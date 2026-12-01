@@ -1,13 +1,3 @@
-/**
- * H.264/H.265 文件读取模块 —— 实现
- *
- * 流程：
- *   1. start() 读取整个文件到内存
- *   2. parseAnnexB() 扫描 start code (00 00 01 / 00 00 00 01) 拆分 NAL unit，
- *      按 first_slice_in_pic_flag / AUD 边界将 NAL 分组为 Access Unit（完整帧）
- *   3. readThread 以指定帧率循环回调，文件读完自动从头循环
- */
-
 #include "fileCapturer.h"
 
 #include <stdio.h>

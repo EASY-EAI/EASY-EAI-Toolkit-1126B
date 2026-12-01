@@ -1,22 +1,3 @@
-/**
- * SOME/IP + AVTP 融合方案 —— Client 端（接收端 / 显示端）
- *
- * 使用 VCIC 统一接口（ISO 17215）实现：
- *   - VCIC_client_create()           创建客户端
- *   - VCIC_client_subscribe_event()  订阅事件通知
- *   - VCIC_client_start_stream()     请求取流
- *   - VCIC_client_stop_stream()       停止取流
- *
- * 数据面：VCIC 帧回调 → RK_MPI VDEC 解码 → NV12 DMA-BUF → display zero-copy 显示
- *
- * 用法：
- *   sudo ./vcic_stream_client <server_ip> [ifname] [local_ip] [fmt]
- * 示例：
- *   sudo ./vcic_stream_client 192.168.1.20 eth0 192.168.1.30 h264
- *
- * 需要权限：CAP_NET_RAW（AVTP 使用裸以太网 socket）
- */
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,12 +8,12 @@
 #include <time.h>
 #include <semaphore.h>
 #include <pthread.h>
+#include <atomic>
 
 #include "log_manager_pro.h"
 #include "vcic.h"
 #include "rkDecoder.h"
-#include "display_pro.h"      /* screen_init, disp_init_pro, add_window_to, window_commit_pro, window_refresh_pro */
-#include <rga/rga.h>          /* RK_FORMAT_YCbCr_420_SP (NV12) */
+#include "display.h"          /* display_overlay_init, display_overlay_commit, display_overlay_uninit */
 
 /* ======================== 日志句柄 ======================== */
 static log_mgr_t    g_logMgr   = LOG_MGR_INVALID;
@@ -49,6 +30,14 @@ static volatile sig_atomic_t g_shuttingDown = 0;
 static const uint8_t STREAM_ID[8] = {0x00, 0x1B, 0x21, 0xFF, 0xFE, 0x00, 0x00, 0x01};
 static const uint8_t MCAST_MAC[6] = {0x91, 0xE0, 0xF0, 0x00, 0x0E, 0x80};
 
+/* 服务端 IP：空串表示通过 SOME/IP-SD 自动发现 */
+static char g_serverIp[16] = "";
+
+/* 数据面：默认 AVTP，可用 --plane rtp 切换；RTP 参数留 0 由库取默认值 */
+static VCIC_DataPlane_t g_plane     = VCIC_DATA_PLANE_AVTP;
+static char             g_rtpDstIp[16] = "";
+static uint16_t         g_rtpPort      = 0;
+
 /* 帧重组缓冲区 */
 static std::vector<uint8_t> g_reassemblyBuf;
 static pthread_mutex_t g_reassemblyMutex = PTHREAD_MUTEX_INITIALIZER;
@@ -59,65 +48,17 @@ static RkDecoder *g_pDecoder = NULL;
 /* VCIC Client 实例 */
 static VCIC_Client *g_vcicClient = NULL;
 
-/* 显示窗口 */
-static int g_winChn = -1;
+/* 当前是否在取流（终端命令线程与主线程共享） */
+static std::atomic<int> g_streamActive(0);
+
+/* 取流启停控制锁：自动发现模式下主线程与终端线程可能同时调用 start */
+static pthread_mutex_t g_ctrlMutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* 统计计数 */
 static uint32_t g_frag_cnt  = 0;
 static uint32_t g_byte_cnt  = 0;
 static uint32_t g_frame_cnt = 0;
 static uint32_t g_disp_cnt  = 0;
-
-/* ======================== 独立显示线程 ======================== */
-/* window_refresh_pro 可能阻塞（等 VSYNC），如果在解码回调中同步调用，
- * 会导致 VDEC 输出缓冲区耗尽、画面冻结。
- *
- * 解决方案：onDecoded 只做轻量的 window_commit_pro，
- * 由独立显示线程异步调用 window_refresh_pro。
- * 若显示线程仍在刷新上一帧，新帧只 commit 不 refresh，
- * 等 display 空闲后自动刷新最新帧。 */
-static volatile sig_atomic_t g_displayBusy = 0;
-static sem_t   g_displaySem;
-static pthread_t g_displayTid = 0;
-
-static uint32_t g_refresh_cnt = 0;
-
-static void *display_thread(void *para)
-{
-    (void)para;
-    PRINT_INFO(h_display, "display thread started\n");
-
-    while (g_running) {
-        /* 等待刷新信号，超时 500ms 以便检查 g_running */
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 500 * 1000 * 1000;
-        if (ts.tv_nsec >= 1000000000) {
-            ts.tv_sec += 1;
-            ts.tv_nsec -= 1000000000;
-        }
-        if (sem_timedwait(&g_displaySem, &ts) != 0) {
-            PRINT_DEBUG(h_display, "display thread: sem timeout (alive, refresh_cnt=%u)\n", g_refresh_cnt);
-            continue;
-        }
-        if (!g_running) break;
-
-        /* 执行 RGA 合成 + DRM commit（可能阻塞，但在独立线程中不影响解码） */
-        window_refresh_pro();
-        g_refresh_cnt++;
-
-        __sync_synchronize();
-        g_displayBusy = 0;
-
-        if ((g_refresh_cnt % 30) == 0) {
-            PRINT_DEBUG(h_display, "display thread alive: refresh_cnt=%u disp_cnt=%u\n",
-                        g_refresh_cnt, g_disp_cnt);
-        }
-    }
-
-    PRINT_INFO(h_display, "display thread exiting (refresh_cnt=%u)\n", g_refresh_cnt);
-    return NULL;
-}
 
 /* ======================== 信号处理 ======================== */
 /* 第一次信号 → 优雅关闭（设置 g_running=0）
@@ -134,40 +75,31 @@ static void on_signal(int sig)
 }
 
 /* ======================== 解码回调 → zero-copy 屏幕显示 ======================== */
-/* 仅做轻量的 window_commit_pro，不调用 window_refresh_pro。
- * 由独立 display_thread 异步刷新，避免阻塞解码线程。 */
+/* 直接把解码输出的 NV12 DMA-BUF 提交到 overlay 图层（支持 NV12 缩放），
+ * 回调返回后解码器即可复用该缓冲。 */
 static void onDecoded(int dmabuf_fd, int width, int height,
                       int hor_stride, int ver_stride, void *userData)
 {
     (void)userData;
     (void)ver_stride;
 
-    if (dmabuf_fd < 0 || width <= 0 || height <= 0 || g_winChn < 0) {
+    if (dmabuf_fd < 0 || width <= 0 || height <= 0) {
         return;
     }
 
-    /* 将 VDEC 输出的 NV12 DMA-BUF fd 交给 display 库 */
-    display_dmabuf_frame_t frame;
-    memset(&frame, 0, sizeof(frame));
-    frame.dmabuf_fd  = dmabuf_fd;
-    frame.width      = width;
-    frame.height     = height;
-    frame.pitch_bytes = hor_stride;
-    frame.rotation   = 0;
-    frame.rga_format = RK_FORMAT_YCbCr_420_SP;  /* NV12 */
-
-    window_commit_pro(g_winChn, &frame);
-
-    /* 通知显示线程刷新（如果它空闲的话） */
-    __sync_synchronize();
-    if (!g_displayBusy) {
-        g_displayBusy = 1;
-        sem_post(&g_displaySem);
+    int ret = display_overlay_commit(dmabuf_fd, width, height,
+                                     DISPLAY_FMT_NV12, hor_stride);
+    if (ret != 0) {
+        if ((g_disp_cnt % 300) == 0) {
+            PRINT_ERROR(h_display, "display_overlay_commit failed ret=%d (%dx%d fd=%d pitch=%d)\n",
+                        ret, width, height, dmabuf_fd, hor_stride);
+        }
+        return;
     }
 
     g_disp_cnt++;
-    PRINT_DEBUG(h_dec, "onDecoded: frame=%u %dx%d fd=%d dispBusy=%d refresh_cnt=%u\n",
-               g_disp_cnt, width, height, dmabuf_fd, (int)g_displayBusy, g_refresh_cnt);
+    PRINT_DEBUG(h_dec, "onDecoded: frame=%u %dx%d fd=%d\n",
+               g_disp_cnt, width, height, dmabuf_fd);
     if ((g_disp_cnt % 300) == 1) {
         PRINT_INFO(h_client, "[client]: displayed frame %u (%dx%d fd=%d)\n",
                    g_disp_cnt, width, height, dmabuf_fd);
@@ -254,26 +186,261 @@ static int32_t on_frame_lost(void *pObj, uint16_t eventId,
     return 0;
 }
 
+/* ======================== 取流启停（显示端控制） ======================== */
+
+/* 启动取流：清掉上次残留的分片后向摄像头发送 START_STREAM。
+ * 返回 0=成功, -1=失败 */
+static int client_start_stream(void)
+{
+    if (!g_vcicClient) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_ctrlMutex);
+
+    pthread_mutex_lock(&g_reassemblyMutex);
+    g_reassemblyBuf.clear();
+    pthread_mutex_unlock(&g_reassemblyMutex);
+
+    if (VCIC_client_start_stream(g_vcicClient, NULL, on_vcic_frame) != 0) {
+        PRINT_ERROR(h_client, "[client]: VCIC_client_start_stream failed\n");
+        pthread_mutex_unlock(&g_ctrlMutex);
+        return -1;
+    }
+
+    pthread_mutex_unlock(&g_ctrlMutex);
+
+    g_streamActive = 1;
+    PRINT_INFO(h_client, "[client]: stream started\n");
+    return 0;
+}
+
+/* 启动取流（自动发现模式容忍服务端晚于客户端上电）：
+ *   - 直连模式：一次失败即返回 -1，保持原行为
+ *   - 自动发现模式：start_stream 内部最多等 3s 发现，失败后每秒重试，
+ *     直到成功或 g_running 被 Ctrl+C / quit 清掉 */
+static int client_start_stream_wait(void)
+{
+    int announced = 0;
+
+    while (g_running) {
+        if (client_start_stream() == 0) {
+            return 0;
+        }
+
+        if (g_serverIp[0] != '\0') {
+            return -1;
+        }
+
+        if (!announced) {
+            fprintf(stderr, "[client]: server not discovered yet, waiting for SD OfferService...\n");
+            PRINT_INFO(h_client, "[client]: waiting for VCIC server via SOME/IP-SD...\n");
+            announced = 1;
+        }
+
+        poll(NULL, 0, 1000);
+    }
+
+    return -1;
+}
+
+/* 停止取流：摄像头最多再过 2s 空闲超时后关闭采集。
+ * 屏幕上保持最后一帧，不主动清图层 */
+static void client_stop_stream(void)
+{
+    if (!g_vcicClient || !g_streamActive.load()) {
+        return;
+    }
+
+    pthread_mutex_lock(&g_ctrlMutex);
+    VCIC_client_stop_stream(g_vcicClient);
+    pthread_mutex_unlock(&g_ctrlMutex);
+    g_streamActive = 0;
+
+    pthread_mutex_lock(&g_reassemblyMutex);
+    g_reassemblyBuf.clear();
+    pthread_mutex_unlock(&g_reassemblyMutex);
+
+    PRINT_INFO(h_client, "[client]: stream stopped (last frame kept)\n");
+}
+
+/* ======================== 参数命令辅助 ======================== */
+static const char *vcic_ret_str(int32_t ret)
+{
+    switch (ret) {
+    case 0:                    return "OK";
+    case VCIC_ERR_PARAM_ID:    return "unsupported param id";
+    case VCIC_ERR_PARAM_LEN:   return "invalid param length";
+    case VCIC_ERR_PARAM_VALUE: return "invalid param value";
+    case VCIC_ERR_STATE:       return "state not allowed";
+    case VCIC_ERR_INTERNAL:    return "internal error / no param callback";
+    case VCIC_ERR_TRANSPORT:   return "transport error / timeout";
+    default:                   return "unknown error";
+    }
+}
+
+static int parse_hex_payload(const char *s, uint8_t *out, uint32_t maxLen,
+                             uint32_t *outLen)
+{
+    size_t n = strlen(s);
+    if (n == 0 || (n % 2) != 0 || (n / 2) > maxLen) {
+        return -1;
+    }
+    for (size_t i = 0; i < n / 2; i++) {
+        unsigned int v = 0;
+        if (sscanf(s + i * 2, "%2x", &v) != 1) {
+            return -1;
+        }
+        out[i] = (uint8_t)v;
+    }
+    *outLen = (uint32_t)(n / 2);
+    return 0;
+}
+
+static void print_param_resp(const char *tag, uint16_t id, int32_t ret,
+                             const uint8_t *data, uint32_t len)
+{
+    if (ret != 0) {
+        len = 0;
+    }
+    printf("[client]: %s id=0x%04x ret=%d (%s) len=%u data=",
+           tag, id, ret, vcic_ret_str(ret), len);
+    for (uint32_t i = 0; i < len; i++) {
+        printf("%02x", data[i]);
+    }
+    printf("\n");
+}
+
+/* ======================== 终端命令线程 ======================== */
+static void *terminal_thread(void *para)
+{
+    (void)para;
+    char cmd[64];
+    struct pollfd pfd;
+    pfd.fd = STDIN_FILENO;
+    pfd.events = POLLIN;
+
+    printf("\n命令: start | stop | status | set <id> <hex> | get <id> | quit\n> ");
+    fflush(stdout);
+
+    while (g_running) {
+        int ret = poll(&pfd, 1, 1000);
+        if (ret <= 0) {
+            continue;
+        }
+
+        if (fgets(cmd, sizeof(cmd), stdin) == NULL) break;
+
+        cmd[strcspn(cmd, "\r\n")] = '\0';
+
+        if (strcmp(cmd, "start") == 0) {
+            client_start_stream();
+        } else if (strcmp(cmd, "stop") == 0) {
+            client_stop_stream();
+        } else if (strcmp(cmd, "status") == 0) {
+            printf("[client]: streaming=%d frags=%u frames=%u bytes=%u displayed=%u\n",
+                   g_streamActive.load(), g_frag_cnt, g_frame_cnt, g_byte_cnt, g_disp_cnt);
+        } else if (strcmp(cmd, "set") == 0 || strncmp(cmd, "set ", 4) == 0) {
+            unsigned int id = 0;
+            char hex[33] = {0};
+            uint8_t buf[16];
+            uint32_t len = 0;
+
+            if (!g_vcicClient) {
+                printf("[client]: VCIC client not ready\n");
+            } else if (sscanf(cmd, "set %x %32s", &id, hex) != 2) {
+                printf("用法: set <param_id_hex> <value_hex>  例: set 3 001e8480\n");
+            } else if (parse_hex_payload(hex, buf, sizeof(buf), &len) != 0) {
+                printf("参数值需为偶数长度十六进制，最多 %u 字节\n",
+                       (unsigned)sizeof(buf));
+            } else {
+                int32_t ret = VCIC_client_set_param(g_vcicClient, (uint16_t)id,
+                                                    buf, len);
+                printf("[client]: SET id=0x%04x len=%u ret=%d (%s)\n",
+                       id, len, ret, vcic_ret_str(ret));
+                PRINT_INFO(h_client, "[client]: SET param id=0x%04x len=%u ret=%d\n",
+                           id, len, ret);
+            }
+        } else if (strcmp(cmd, "get") == 0 || strncmp(cmd, "get ", 4) == 0) {
+            unsigned int id = 0;
+            uint8_t resp[VCIC_PARAM_RESP_MAX_LEN];
+            uint32_t respLen = sizeof(resp);
+
+            if (!g_vcicClient) {
+                printf("[client]: VCIC client not ready\n");
+            } else if (sscanf(cmd, "get %x", &id) != 1) {
+                printf("用法: get <param_id_hex>  例: get 3\n");
+            } else {
+                int32_t ret = VCIC_client_get_param(g_vcicClient, (uint16_t)id,
+                                                    resp, &respLen);
+                print_param_resp("GET", (uint16_t)id, ret, resp, respLen);
+                PRINT_INFO(h_client, "[client]: GET param id=0x%04x ret=%d len=%u\n",
+                           id, ret, respLen);
+            }
+        } else if (strcmp(cmd, "quit") == 0 || strcmp(cmd, "q") == 0) {
+            g_running = 0;
+            break;
+        } else if (cmd[0] != '\0') {
+            printf("未知命令: %s\n", cmd);
+            printf("可用命令: start | stop | status | set <id> <hex> | get <id> | quit\n");
+        }
+
+        printf("> ");
+        fflush(stdout);
+    }
+
+    return NULL;
+}
+
+/* ======================== 选项解析 ======================== */
+/* 从 argv 中取出 --plane / --rtp-dst / --rtp-port，其余参数原位压缩，
+ * 位置参数解析逻辑保持不变。返回压缩后的参数个数。 */
+static int parse_plane_options(int argc, char *argv[])
+{
+    int out = 1;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--plane") == 0 && i + 1 < argc) {
+            g_plane = (strcmp(argv[++i], "rtp") == 0)
+                          ? VCIC_DATA_PLANE_RTP : VCIC_DATA_PLANE_AVTP;
+        } else if (strcmp(argv[i], "--rtp-dst") == 0 && i + 1 < argc) {
+            strncpy(g_rtpDstIp, argv[++i], sizeof(g_rtpDstIp) - 1);
+        } else if (strcmp(argv[i], "--rtp-port") == 0 && i + 1 < argc) {
+            g_rtpPort = (uint16_t)atoi(argv[++i]);
+        } else {
+            argv[out++] = argv[i];
+        }
+    }
+
+    return out;
+}
+
 /* ======================== main ======================== */
 int main(int argc, char *argv[])
 {
-    const char *server_ip = NULL;
+    const char *server_ip = "";   /* 空串 = SOME/IP-SD 自动发现 */
     const char *ifname    = "eth0";
     const char *local_ip  = "";
     const char *fmt       = "h264";
+    pthread_t  termTid    = 0;
 
-    if (argc < 2) {
-        printf("Usage: %s <server_ip> [ifname] [local_ip] [fmt]\n", argv[0]);
-        printf("  server_ip : VCIC server address\n");
-        printf("  ifname    : network interface for AVTP (default eth0)\n");
-        printf("  local_ip  : optional local bind IP (default any)\n");
-        printf("  fmt       : h264|h265 (default h264, must match server)\n");
-        return -1;
-    }
-    server_ip = argv[1];
+    argc = parse_plane_options(argc, argv);
+
+    printf("Usage: %s [server_ip|auto] [ifname] [local_ip] [fmt]\n", argv[0]);
+    printf("  server_ip : VCIC server address; omit or 'auto' = SOME/IP-SD discovery\n");
+    printf("  ifname    : network interface (default eth0)\n");
+    printf("  local_ip  : optional local bind IP (default any)\n");
+    printf("  fmt       : h264|h265 (default h264, must match server)\n");
+    printf("  --plane   : avtp|rtp (default avtp)\n");
+    printf("  --rtp-dst : optional RTP multicast group (default: from server response)\n");
+    printf("  --rtp-port: RTP recv port (default: %d)\n", VCIC_RTP_PORT);
+
+    if (argc >= 2 && strcmp(argv[1], "auto") != 0) server_ip = argv[1];
     if (argc >= 3) ifname = argv[2];
     if (argc >= 4) local_ip = argv[3];
     if (argc >= 5) fmt = argv[4];
+
+    strncpy(g_serverIp, server_ip, sizeof(g_serverIp) - 1);
 
     /* 确保 stdout/stderr 无缓冲，便于调试 */
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -284,6 +451,9 @@ int main(int argc, char *argv[])
     h_client  = log_register(g_logMgr, "client");
     h_dec     = log_register(g_logMgr, "dec");
     h_display = log_register(g_logMgr, "display");
+
+    PRINT_INFO(h_client, "[client]: libvcic API version 0x%08x\n", VCIC_get_api_version());
+    fprintf(stderr, "[client]: libvcic API version 0x%08x\n", VCIC_get_api_version());
 
     /* 使用 sigaction 替代 signal，不设 SA_RESTART 以确保中断系统调用 */
     struct sigaction sa;
@@ -302,50 +472,16 @@ int main(int argc, char *argv[])
     sigaddset(&blockMask, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &blockMask, NULL);
 
-    /* ---------------- 初始化屏幕显示（Pro 接口，支持 zero-copy NV12） ---------------- */
-    fprintf(stderr, "[client]: initializing display (pro)...\n");
-    PRINT_INFO(h_client, "[client]: initializing display (pro)...\n");
+    /* ---------------- 初始化屏幕显示（overlay 图层，支持 zero-copy NV12） ---------------- */
+    fprintf(stderr, "[client]: initializing display...\n");
+    PRINT_INFO(h_client, "[client]: initializing display...\n");
 
-    /* 获取屏幕信息 */
-    int screenW = 0, screenH = 0, refresh = 0;
-    if (screen_init() != 0) {
-        fprintf(stderr, "[client]: screen_init failed\n");
-        PRINT_ERROR(h_client, "[client]: screen_init failed\n");
+    if (0 != display_overlay_init()) {
+        fprintf(stderr, "[client]: display_overlay_init failed\n");
+        PRINT_ERROR(h_client, "[client]: display_overlay_init failed\n");
         return -1;
     }
-    screen_info(&screenW, &screenH, &refresh);
-    fprintf(stderr, "[client]: screen: %dx%d@%d\n", screenW, screenH, refresh);
-
-    /* 初始化 display */
-    display_t disp;
-    memset(&disp, 0, sizeof(disp));
-    disp.width  = screenW;
-    disp.height = screenH;
-    if (disp_init_pro(&disp) != 0) {
-        fprintf(stderr, "[client]: disp_init_pro failed\n");
-        PRINT_ERROR(h_client, "[client]: disp_init_pro failed\n");
-        return -1;
-    }
-
-    /* 创建一个全屏窗口 */
-    window_t win;
-    memset(&win, 0, sizeof(win));
-    win.zpos  = 1;
-    win.win_x = 0;
-    win.win_y = 0;
-    win.win_w = screenW;
-    win.win_h = screenH;
-    g_winChn = add_window_to(DISPLAY, &win);
-    if (g_winChn < 0) {
-        fprintf(stderr, "[client]: add_window_to failed\n");
-        PRINT_ERROR(h_client, "[client]: add_window_to failed\n");
-        disp_release_pro();
-        return -1;
-    }
-    fprintf(stderr, "[client]: display window %d created (%dx%d)\n", g_winChn, screenW, screenH);
-
-    /* 初始化显示线程信号量 */
-    sem_init(&g_displaySem, 0, 0);
+    fprintf(stderr, "[client]: display initialized\n");
 
     /* ---------------- 初始化 RkDecoder 解码器 ---------------- */
     fprintf(stderr, "[client]: initializing RK_MPI decoder (%s)...\n", fmt);
@@ -357,16 +493,10 @@ int main(int argc, char *argv[])
         PRINT_ERROR(h_client, "[client]: RkDecoder start failed\n");
         delete g_pDecoder;
         g_pDecoder = NULL;
-        remove_window_from(DISPLAY, g_winChn);
-        disp_release_pro();
-        screen_exit();
+        display_overlay_uninit();
         return -1;
     }
     fprintf(stderr, "[client]: RkDecoder started OK\n");
-
-    /* 启动独立显示线程 */
-    pthread_create(&g_displayTid, NULL, display_thread, NULL);
-    fprintf(stderr, "[client]: display thread started\n");
 
     /* ---------------- 创建 VCIC Client ---------------- */
     VCIC_ClientConfig_t cfg;
@@ -377,13 +507,19 @@ int main(int argc, char *argv[])
     cfg.service_id   = VCIC_SERVICE_ID;
     cfg.instance_id  = VCIC_INSTANCE_ID;
     cfg.local_port   = 30492;  /* 客户端本地端口，避免与 server 冲突 */
-    strncpy(cfg.server_ip, server_ip, sizeof(cfg.server_ip) - 1);
-    cfg.server_port  = VCIC_APP_PORT;
+    strncpy(cfg.server_ip, g_serverIp, sizeof(cfg.server_ip) - 1);
+    /* 空串走 SD 自动发现时端口由 OfferService 提供 */
+    cfg.server_port  = (g_serverIp[0] != '\0') ? VCIC_APP_PORT : 0;
     memcpy(cfg.stream_id, STREAM_ID, 8);
     memcpy(cfg.multicast_mac, MCAST_MAC, 6);
 
-    fprintf(stderr, "[client]: creating VCIC client (server=%s:%u if=%s local=%s)...\n",
-            server_ip, VCIC_APP_PORT, ifname, local_ip[0] ? local_ip : "auto");
+    if (g_serverIp[0] != '\0') {
+        fprintf(stderr, "[client]: creating VCIC client (server=%s:%u if=%s local=%s)...\n",
+                g_serverIp, cfg.server_port, ifname, local_ip[0] ? local_ip : "auto");
+    } else {
+        fprintf(stderr, "[client]: creating VCIC client (server=auto via SOME/IP-SD if=%s local=%s)...\n",
+                ifname, local_ip[0] ? local_ip : "auto");
+    }
     g_vcicClient = VCIC_client_create(&cfg);
     if (!g_vcicClient) {
         fprintf(stderr, "[client]: VCIC_client_create failed\n");
@@ -392,25 +528,62 @@ int main(int argc, char *argv[])
     }
     fprintf(stderr, "[client]: VCIC client created OK\n");
 
+    /* 数据面在 start_stream 之前选定；AVTP 为库默认值，无需调用 */
+    if (g_plane == VCIC_DATA_PLANE_RTP) {
+        VCIC_RtpConfig_t rtp;
+        memset(&rtp, 0, sizeof(rtp));
+        if (g_rtpDstIp[0] != '\0')
+            strncpy(rtp.dst_ip, g_rtpDstIp, sizeof(rtp.dst_ip) - 1);
+        rtp.local_port = g_rtpPort;
+        int32_t ret = VCIC_client_set_data_plane(g_vcicClient, VCIC_DATA_PLANE_RTP, &rtp);
+        if (ret != 0) {
+            fprintf(stderr, "[client]: VCIC_client_set_data_plane(RTP) failed ret=%d\n", ret);
+            PRINT_ERROR(h_client, "[client]: VCIC_client_set_data_plane(RTP) failed ret=%d\n", ret);
+            VCIC_client_destroy(g_vcicClient);
+            g_vcicClient = NULL;
+            goto cleanup_decoder;
+        }
+        fprintf(stderr, "[client]: data plane RTP (group=%s port=%u)\n",
+                g_rtpDstIp[0] ? g_rtpDstIp : "from server response",
+                g_rtpPort ? g_rtpPort : VCIC_RTP_PORT);
+    }
+
     /* 订阅事件 */
     VCIC_client_subscribe_event(g_vcicClient, NULL, VCIC_EVENT_CAM_STATUS, on_cam_status);
     VCIC_client_subscribe_event(g_vcicClient, NULL, VCIC_EVENT_FRAME_LOST, on_frame_lost);
 
-    PRINT_INFO(h_client, "[client]: VCIC Client connected to %s:%u\n", server_ip, VCIC_APP_PORT);
+    if (g_serverIp[0] != '\0') {
+        PRINT_INFO(h_client, "[client]: VCIC Client connected to %s:%u\n",
+                   g_serverIp, cfg.server_port);
+    } else {
+        PRINT_INFO(h_client, "[client]: VCIC Client created, server via SOME/IP-SD\n");
+    }
 
-    /* 启动取流 */
+    /* ---------------- 终端命令线程 ----------------
+     * 必须在解除信号屏蔽之前创建，使其继承屏蔽，
+     * 把 Ctrl+C 留给主线程处理
+     */
+    pthread_create(&termTid, NULL, terminal_thread, NULL);
+
+    /* 主线程解除屏蔽 —— 确保信号只投递到主线程 */
+    pthread_sigmask(SIG_UNBLOCK, &blockMask, NULL);
+
+    /* ---------------- 启动取流 ----------------
+     * 自动发现模式下摄像头可能比显示端晚上电，失败会每秒重试
+     * （start_stream 内部每次最多等 3s 发现），Ctrl+C / quit 可中止等待。
+     */
     fprintf(stderr, "[client]: starting stream...\n");
-    if (VCIC_client_start_stream(g_vcicClient, NULL, on_vcic_frame) != 0) {
-        fprintf(stderr, "[client]: VCIC_client_start_stream failed\n");
-        PRINT_ERROR(h_client, "[client]: VCIC_client_start_stream failed\n");
-        goto cleanup_vcic;
+    if (client_start_stream_wait() != 0) {
+        if (g_running) {
+            fprintf(stderr, "[client]: VCIC_client_start_stream failed\n");
+            PRINT_ERROR(h_client, "[client]: VCIC_client_start_stream failed\n");
+            g_running = 0;
+        }
+        goto shutdown;
     }
 
     fprintf(stderr, "[client]: stream started, waiting for video frames...\n\n");
     PRINT_INFO(h_client, "[client]: stream started, waiting for video frames...\n\n");
-
-    /* 主线程解除屏蔽 —— 确保信号只投递到主线程 */
-    pthread_sigmask(SIG_UNBLOCK, &blockMask, NULL);
 
     /* ---------------- 主循环 ---------------- */
     while (g_running) {
@@ -419,27 +592,22 @@ int main(int argc, char *argv[])
         if (g_frame_cnt > 0) {
             PRINT_INFO(h_client, "[client]: stats: frags=%u frames=%u bytes=%u displayed=%u\n",
                    g_frag_cnt, g_frame_cnt, g_byte_cnt, g_disp_cnt);
-            PRINT_DEBUG(h_client, "main loop alive: frags=%u frames=%u bytes=%u displayed=%u refresh=%u\n",
-                   g_frag_cnt, g_frame_cnt, g_byte_cnt, g_disp_cnt, g_refresh_cnt);
+            PRINT_DEBUG(h_client, "main loop alive: frags=%u frames=%u bytes=%u displayed=%u\n",
+                   g_frag_cnt, g_frame_cnt, g_byte_cnt, g_disp_cnt);
         } else {
             PRINT_DEBUG(h_client, "main loop alive: waiting for frames...\n");
         }
     }
 
+shutdown:
     /* ---------------- 清理 ---------------- */
     fprintf(stderr, "[client]: shutting down... (再按 Ctrl+C 可强制退出)\n");
     PRINT_INFO(h_client, "[client]: shutting down...\n");
-    VCIC_client_stop_stream(g_vcicClient);
-
-    /* 停止显示线程 */
-    if (g_displayTid) {
-        sem_post(&g_displaySem);  /* 唤醒线程使其退出 */
-        pthread_join(g_displayTid, NULL);
-        g_displayTid = 0;
+    if (termTid) {
+        pthread_join(termTid, NULL);
     }
-    sem_destroy(&g_displaySem);
+    client_stop_stream();
 
-cleanup_vcic:
     if (g_vcicClient) {
         VCIC_client_unsubscribe_event(g_vcicClient, VCIC_EVENT_CAM_STATUS);
         VCIC_client_unsubscribe_event(g_vcicClient, VCIC_EVENT_FRAME_LOST);
@@ -456,12 +624,7 @@ cleanup_decoder:
         g_pDecoder = NULL;
     }
 
-    if (g_winChn >= 0) {
-        remove_window_from(DISPLAY, g_winChn);
-        g_winChn = -1;
-    }
-    disp_release_pro();
-    screen_exit();
+    display_overlay_uninit();
     fprintf(stderr, "[client]: display released\n");
     PRINT_INFO(h_client, "[client]: display released\n");
 

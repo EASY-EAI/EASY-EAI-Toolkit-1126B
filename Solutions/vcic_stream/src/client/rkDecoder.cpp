@@ -1,20 +1,3 @@
-/**
- * RK_MPI VDEC 硬件解码模块 —— 实现
- *
- * 流程：
- *   1. RK_MPI_SYS_Init()
- *   2. RK_MPI_VDEC_CreateChn() — 创建 VDEC 通道
- *   3. RK_MPI_VDEC_StartRecvStream() — 开始接收码流
- *   4. pushData() → 入队（非阻塞）→ pushThread 异步 RK_MPI_MMZ_Alloc + RK_MPI_VDEC_SendStream
- *   5. getFrameThread → RK_MPI_VDEC_GetFrame — 获取解码后 NV12 帧
- *   6. 回调上层，直接传递 DMA-BUF fd（zero-copy，由 display 库做 RGA 转换）
- *
- * 关键设计：
- *   - pushData 非阻塞，仅拷贝数据入队列，避免阻塞回调线程
- *   - pushThread 独立线程送流，SendStream 使用有限超时（100ms）防止死锁
- *   - 队列满时丢旧帧，保证实时性
- */
-
 #include "rkDecoder.h"
 
 #include <stdio.h>

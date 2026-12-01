@@ -1,38 +1,3 @@
-/**
- * SOME/IP + AVTP 融合方案 —— Server 端（摄像头 / 推流端）
- *
- * 使用 VCIC 统一接口（ISO 17215）实现：
- *   - VCIC_server_create()          创建服务
- *   - VCIC_server_register_feed()   注册视频帧数据源回调
- *   - VCIC_server_send_event()      推送事件通知
- *
- * 数据面（二选一）：
- *   [RK_MPI 模式]    MIPI sensor → RK_MPI_VI → RK_MPI_VENC → 码流回调
- *                   (ISP 3A 由 rkaiq_3A.service 负责)
- *   [文件模式]        H.264/H.265 AnnexB 文件 → NAL 解析 → Access Unit 回调
- *
- * 终端控制：
- *   - start   → 开始推流
- *   - stop    → 停止推流
- *   - status  → 打印当前状态
- *   - quit    → 退出程序
- *
- * 用法：
- *   [RK_MPI 模式] (默认)
- *     sudo ./vcic_stream_server [ifname] [local_ip] [width] [height] [framerate] [fmt]
- *   示例：
- *     sudo ./vcic_stream_server eth0 192.168.1.20 1920 1080 30 h264
- *
- *   前置条件：rkaiq_3A.service 必须已启动（systemctl start rkaiq_3A.service）
- *
- *   [文件模式]
- *     sudo ./vcic_stream_server --file <h264_file> [ifname] [local_ip] [framerate] [fmt]
- *   示例：
- *     sudo ./vcic_stream_server --file miaobiao.h264 eth0 192.168.1.20 30 h264
- *
- * 需要权限：CAP_NET_RAW（AVTP 使用裸以太网 socket）
- */
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +5,8 @@
 #include <signal.h>
 #include <poll.h>
 #include <pthread.h>
+#include <time.h>
+#include <atomic>
 
 #include "log_manager_pro.h"
 #include "vcic.h"
@@ -62,6 +29,16 @@ static volatile sig_atomic_t g_running  = 1;
 static volatile sig_atomic_t g_streaming = 0;
 /* 是否已进入关闭流程（用于二次 Ctrl+C 强制退出） */
 static volatile sig_atomic_t g_shuttingDown = 0;
+
+/* 取流需求：VCIC 库只会在有客户端取流时调用 feed 回调，
+ * 因此回调时间戳即为“显示端是否正在取流”的心跳 */
+static std::atomic<uint64_t> g_lastFeedUs(0);
+/* 超过该时长没有 feed 回调，判定显示端已停止取流 */
+static const uint64_t STREAM_IDLE_TIMEOUT_US   = 2 * 1000 * 1000ULL;
+/* 采集启动失败后的重试间隔，避免每秒重试刷屏 */
+static const uint64_t START_RETRY_INTERVAL_US  = 5 * 1000 * 1000ULL;
+static uint64_t g_startRetryAfterUs = 0;
+
 static SourceMode   g_sourceMode   = SOURCE_RK;
 static char         g_ifname[16]   = "eth0";
 static char         g_filePath[256] = "";
@@ -70,6 +47,11 @@ static int          g_width        = 1920;
 static int          g_height       = 1080;
 static int          g_framerate    = 30;
 static char         g_videoFmt[8]  = "h264";
+
+/* 数据面：默认 AVTP，可用 --plane rtp 切换；RTP 参数留 0 由库取默认值 */
+static VCIC_DataPlane_t g_plane     = VCIC_DATA_PLANE_AVTP;
+static char             g_rtpDstIp[16] = "";
+static uint16_t         g_rtpDstPort   = 0;
 
 /* 线程安全锁 */
 static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -110,6 +92,14 @@ static void on_signal(int sig)
     g_running = 0;
 }
 
+/* ======================== 单调时钟 ======================== */
+static uint64_t now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
 /* ======================== 帧回调 → 缓存到帧缓冲 ======================== */
 /* RK_MPI 模式和文件模式共用同一回调 */
 static void onFrame(const uint8_t *data, uint32_t len,
@@ -146,6 +136,9 @@ static int32_t on_vcic_feed(void *pObj, uint8_t **data, uint32_t *len, uint8_t *
 {
     (void)pObj;
 
+    /* 库只在客户端 START_STREAM 之后才会调用本回调，这里刷新取流需求心跳 */
+    g_lastFeedUs.store(now_us(), std::memory_order_relaxed);
+
     pthread_mutex_lock(&g_frameLock);
     if (g_frameBuf && g_frameLen > 0) {
         *data = g_frameBuf;
@@ -170,6 +163,72 @@ static int32_t on_vcic_feed(void *pObj, uint8_t **data, uint32_t *len, uint8_t *
     return 0;
 }
 
+/* ======================== 参数回调 → 打印并缓存，不做实际应用 ======================== */
+/* 库已校验 param_id 与 SET 长度；这里只打印并缓存最近一次 SET 的值，
+ * 用于验证 Client → Server 的参数下发链路。 */
+struct ParamCache {
+    uint16_t id;
+    uint32_t len;
+    uint8_t  data[16];
+};
+
+static ParamCache      g_paramCache = {0, 0, {0}};
+static pthread_mutex_t g_paramLock  = PTHREAD_MUTEX_INITIALIZER;
+
+static void print_param_hex(const char *tag, uint16_t id,
+                            const uint8_t *data, uint32_t len)
+{
+    fprintf(stderr, "[server]: PARAM %s id=0x%04x len=%u data=", tag, id, len);
+    for (uint32_t i = 0; i < len; i++) {
+        fprintf(stderr, "%02x", data[i]);
+    }
+    fprintf(stderr, "\n");
+}
+
+static int32_t on_vcic_param(void *pObj, VCIC_ParamOp_t op, uint16_t paramId,
+                             const uint8_t *data, uint32_t len,
+                             uint8_t *resp, uint32_t *respLen)
+{
+    (void)pObj;
+
+    if (op == VCIC_PARAM_OP_SET) {
+        pthread_mutex_lock(&g_paramLock);
+        g_paramCache.id  = paramId;
+        g_paramCache.len = (len <= sizeof(g_paramCache.data)) ? len : sizeof(g_paramCache.data);
+        if (g_paramCache.len > 0 && data) {
+            memcpy(g_paramCache.data, data, g_paramCache.len);
+        }
+        pthread_mutex_unlock(&g_paramLock);
+
+        print_param_hex("SET", paramId, data, len);
+        PRINT_INFO(h_server, "[server]: PARAM SET id=0x%04x len=%u (print only, not applied)\n",
+                   paramId, len);
+        return 0;
+    }
+
+    /* GET：返回最近一次 SET 的值，证明链路可双向通行 */
+    uint8_t  cached[sizeof(g_paramCache.data)];
+    uint32_t cachedLen = 0;
+    int32_t  ret = VCIC_ERR_STATE;
+
+    pthread_mutex_lock(&g_paramLock);
+    if (g_paramCache.len > 0 && g_paramCache.id == paramId &&
+        resp && respLen && g_paramCache.len <= *respLen) {
+        memcpy(cached, g_paramCache.data, g_paramCache.len);
+        cachedLen = g_paramCache.len;
+        *respLen  = cachedLen;
+        ret = 0;
+    }
+    pthread_mutex_unlock(&g_paramLock);
+
+    if (ret == 0) {
+        print_param_hex("GET (cached)", paramId, cached, cachedLen);
+    } else {
+        fprintf(stderr, "[server]: PARAM GET id=0x%04x -> no cached value\n", paramId);
+    }
+    return ret;
+}
+
 /* ======================== 推流控制函数 ======================== */
 
 /* 启动推流：启动数据源采集即可。
@@ -184,6 +243,10 @@ static int do_start_stream(void)
         return 1;
     }
 
+    /* 采集管线起来后的前几帧（含 SPS/PPS + IDR）要放行，
+     * 否则客户端要等下一个 GOP 才有画面 */
+    g_streaming = 1;
+
     if (g_sourceMode == SOURCE_FILE) {
         /* ---- 文件模式 ---- */
         g_pFileCapturer = new FileCapturer(g_filePath, g_framerate, g_videoFmt);
@@ -193,6 +256,7 @@ static int do_start_stream(void)
                    g_filePath);
             delete g_pFileCapturer;
             g_pFileCapturer = NULL;
+            g_streaming = 0;
             pthread_mutex_unlock(&g_mutex);
             return 2;
         }
@@ -207,6 +271,7 @@ static int do_start_stream(void)
                    g_width, g_height, g_framerate);
             delete g_pRkCapturer;
             g_pRkCapturer = NULL;
+            g_streaming = 0;
             pthread_mutex_unlock(&g_mutex);
             return 2;
         }
@@ -218,8 +283,6 @@ static int do_start_stream(void)
     g_frame_cnt = 0;
     g_frag_cnt  = 0;
     g_byte_cnt  = 0;
-
-    g_streaming = 1;
 
     pthread_mutex_unlock(&g_mutex);
     return 0;
@@ -263,71 +326,41 @@ static int do_stop_stream(void)
     return 0;
 }
 
-/* 打印状态 */
-static void do_print_status(void)
+/* ======================== 选项解析 ======================== */
+static void print_plane_usage(void)
 {
-    pthread_mutex_lock(&g_mutex);
-    if (g_sourceMode == SOURCE_FILE) {
-        PRINT_INFO(h_server, "[server]: status: streaming=%d source=FILE file=%s @%d %s "
-               "frames=%u frags=%u bytes=%u\n",
-               g_streaming, g_filePath, g_framerate, g_videoFmt,
-               g_frame_cnt, g_frag_cnt, g_byte_cnt);
-    } else {
-        PRINT_INFO(h_server, "[server]: status: streaming=%d source=RK %dx%d@%d %s "
-               "frames=%u frags=%u bytes=%u\n",
-               g_streaming, g_width, g_height, g_framerate, g_videoFmt,
-               g_frame_cnt, g_frag_cnt, g_byte_cnt);
-    }
-    pthread_mutex_unlock(&g_mutex);
+    printf("  --plane   : avtp|rtp (default avtp)\n");
+    printf("  --rtp-dst : RTP dst IP / multicast group (default: from client request)\n");
+    printf("  --rtp-port: RTP dst port (default: %d)\n", VCIC_RTP_PORT);
 }
 
-/* ======================== 终端命令线程 ======================== */
-static void *terminal_thread(void *para)
+/* 从 argv 中取出 --plane / --rtp-dst / --rtp-port，其余参数原位压缩，
+ * 位置参数解析逻辑保持不变。返回压缩后的参数个数。 */
+static int parse_plane_options(int argc, char *argv[])
 {
-    (void)para;
-    char cmd[64];
-    struct pollfd pfd;
-    pfd.fd = STDIN_FILENO;
-    pfd.events = POLLIN;
+    int out = 1;
 
-    printf("\n命令: start | stop | status | quit\n> ");
-    fflush(stdout);
-
-    while (g_running) {
-        int ret = poll(&pfd, 1, 1000);
-        if (ret <= 0) {
-            PRINT_DEBUG(h_server, "terminal_thread alive: waiting for command...\n");
-            continue;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--plane") == 0 && i + 1 < argc) {
+            g_plane = (strcmp(argv[++i], "rtp") == 0)
+                          ? VCIC_DATA_PLANE_RTP : VCIC_DATA_PLANE_AVTP;
+        } else if (strcmp(argv[i], "--rtp-dst") == 0 && i + 1 < argc) {
+            strncpy(g_rtpDstIp, argv[++i], sizeof(g_rtpDstIp) - 1);
+        } else if (strcmp(argv[i], "--rtp-port") == 0 && i + 1 < argc) {
+            g_rtpDstPort = (uint16_t)atoi(argv[++i]);
+        } else {
+            argv[out++] = argv[i];
         }
-
-        if (fgets(cmd, sizeof(cmd), stdin) == NULL) break;
-
-        cmd[strcspn(cmd, "\r\n")] = '\0';
-
-        if (strcmp(cmd, "start") == 0) {
-            do_start_stream();
-        } else if (strcmp(cmd, "stop") == 0) {
-            do_stop_stream();
-        } else if (strcmp(cmd, "status") == 0) {
-            do_print_status();
-        } else if (strcmp(cmd, "quit") == 0 || strcmp(cmd, "q") == 0) {
-            g_running = 0;
-            break;
-        } else if (cmd[0] != '\0') {
-            printf("未知命令: %s\n", cmd);
-            printf("可用命令: start | stop | status | quit");
-        }
-
-        printf("> ");
-        fflush(stdout);
     }
 
-    return NULL;
+    return out;
 }
 
 /* ======================== main ======================== */
 int main(int argc, char *argv[])
 {
+    argc = parse_plane_options(argc, argv);
+
     /* 解析参数 —— 支持两种模式 */
     if (argc >= 2 && strcmp(argv[1], "--file") == 0) {
         /* ---- 文件模式 ---- */
@@ -341,9 +374,10 @@ int main(int argc, char *argv[])
         printf("Usage: %s --file <h264_file> [ifname] [local_ip] [framerate] [fmt]\n", argv[0]);
         printf("  h264_file : H.264/H.265 AnnexB bitstream file\n");
         printf("  ifname    : network interface for AVTP (default %s)\n", g_ifname);
-        printf("  local_ip  : VCIC bind IP (default any)\n");
+        printf("  local_ip  : VCIC bind IP (default: auto from ifname)\n");
         printf("  framerate : playback fps (default %d)\n", g_framerate);
-        printf("  fmt       : h264|h265 (default %s)\n\n", g_videoFmt);
+        printf("  fmt       : h264|h265 (default %s)\n", g_videoFmt);
+        print_plane_usage();
     } else {
         /* ---- RK_MPI 模式（默认） ---- */
         g_sourceMode = SOURCE_RK;
@@ -355,12 +389,13 @@ int main(int argc, char *argv[])
         if (argc >= 7) strncpy(g_videoFmt, argv[6], sizeof(g_videoFmt) - 1);
         printf("Usage: %s [ifname] [local_ip] [width] [height] [framerate] [fmt]\n", argv[0]);
         printf("  ifname    : network interface for AVTP (default %s)\n", g_ifname);
-        printf("  local_ip  : VCIC bind IP (default any)\n");
+        printf("  local_ip  : VCIC bind IP (default: auto from ifname)\n");
         printf("  width     : capture width (default %d)\n", g_width);
         printf("  height    : capture height (default %d)\n", g_height);
         printf("  framerate : capture fps (default %d)\n", g_framerate);
         printf("  fmt       : h264|h265 (default %s)\n", g_videoFmt);
         printf("  * ISP 3A 由 rkaiq_3A.service 负责，请确保已启动\n");
+        print_plane_usage();
         printf("\n  * 文件模式: %s --file <h264_file> [ifname] [local_ip] [framerate] [fmt]\n\n",
                argv[0]);
     }
@@ -394,6 +429,13 @@ int main(int argc, char *argv[])
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
+    /* local_ip 留空（或 "0.0.0.0"）时由 libvcic 按 ifname 解析本机 IPv4
+     * 作为 SD Offer 的 Endpoint；网卡没有 IPv4 时 VCIC_server_create 会失败 */
+    if (g_localIp[0] == '\0') {
+        PRINT_INFO(h_server, "[server]: local_ip empty, libvcic will resolve IPv4 from %s\n",
+                   g_ifname);
+    }
+
     /* ---------------- 创建 VCIC Server ---------------- */
     VCIC_ServerConfig_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -409,18 +451,50 @@ int main(int argc, char *argv[])
 
     g_vcicServer = VCIC_server_create(&cfg);
     if (!g_vcicServer) {
-        PRINT_ERROR(h_server, "VCIC_server_create failed\n");
+        PRINT_ERROR(h_server, "VCIC_server_create failed (ifname=%s local_ip=%s)\n",
+                    g_ifname, g_localIp[0] ? g_localIp : "auto");
         return -1;
     }
 
-    /* 注册视频帧数据源回调 */
-    VCIC_server_register_feed(g_vcicServer, NULL, on_vcic_feed);
+    /* 数据面在 start_stream 之前选定；AVTP 为库默认值，无需调用 */
+    if (g_plane == VCIC_DATA_PLANE_RTP) {
+        VCIC_RtpConfig_t rtp;
+        memset(&rtp, 0, sizeof(rtp));
+        if (g_rtpDstIp[0] != '\0')
+            strncpy(rtp.dst_ip, g_rtpDstIp, sizeof(rtp.dst_ip) - 1);
+        rtp.dst_port = g_rtpDstPort;
+        int32_t ret = VCIC_server_set_data_plane(g_vcicServer, VCIC_DATA_PLANE_RTP, &rtp);
+        if (ret != 0) {
+            PRINT_ERROR(h_server, "[server]: VCIC_server_set_data_plane(RTP) failed ret=%d\n", ret);
+            fprintf(stderr, "[server]: VCIC_server_set_data_plane(RTP) failed ret=%d\n", ret);
+            VCIC_server_destroy(g_vcicServer);
+            g_vcicServer = NULL;
+            return -1;
+        }
+        fprintf(stderr, "[server]: data plane RTP (dst=%s port=%u)\n",
+                g_rtpDstIp[0] ? g_rtpDstIp : "client request",
+                g_rtpDstPort ? g_rtpDstPort : VCIC_RTP_PORT);
+    }
 
+    /* 注册视频帧数据源回调与参数回调 */
+    VCIC_server_register_feed(g_vcicServer, NULL, on_vcic_feed);
+    if (VCIC_server_register_param_cb(g_vcicServer, NULL, on_vcic_param) != 0) {
+        PRINT_ERROR(h_server, "[server]: VCIC_server_register_param_cb failed\n");
+    }
+
+    PRINT_INFO(h_server, "[server]: libvcic API version 0x%08x\n", VCIC_get_api_version());
+    fprintf(stderr, "[server]: libvcic API version 0x%08x\n", VCIC_get_api_version());
     PRINT_INFO(h_server, "[server]: VCIC Server started\n");
     PRINT_INFO(h_server, "[server]:   svc=0x%04x inst=0x%04x port=%u\n", cfg.service_id, cfg.instance_id, cfg.app_port);
-    PRINT_INFO(h_server, "[server]:   AVTP: if=%s stream_id=01 mcast=%02x:%02x:%02x:%02x:%02x:%02x\n",
-           g_ifname, MCAST_MAC[0], MCAST_MAC[1], MCAST_MAC[2],
-           MCAST_MAC[3], MCAST_MAC[4], MCAST_MAC[5]);
+    if (g_plane == VCIC_DATA_PLANE_RTP) {
+        PRINT_INFO(h_server, "[server]:   RTP: if=%s dst=%s port=%u\n",
+               g_ifname, g_rtpDstIp[0] ? g_rtpDstIp : "client request",
+               g_rtpDstPort ? g_rtpDstPort : VCIC_RTP_PORT);
+    } else {
+        PRINT_INFO(h_server, "[server]:   AVTP: if=%s stream_id=01 mcast=%02x:%02x:%02x:%02x:%02x:%02x\n",
+               g_ifname, MCAST_MAC[0], MCAST_MAC[1], MCAST_MAC[2],
+               MCAST_MAC[3], MCAST_MAC[4], MCAST_MAC[5]);
+    }
     if (g_sourceMode == SOURCE_FILE) {
         PRINT_INFO(h_server, "[server]:   Source: FILE  file=%s @%d %s\n",
                g_filePath, g_framerate, g_videoFmt);
@@ -428,24 +502,43 @@ int main(int argc, char *argv[])
         PRINT_INFO(h_server, "[server]:   Source: RK    %dx%d@%d %s (3A: rkaiq_3A.service)\n",
                g_width, g_height, g_framerate, g_videoFmt);
     }
-    PRINT_INFO(h_server, "[server]:   终端命令: start | stop | status | quit\n\n");
-
-    /* ---------------- 启动终端命令线程 ----------------
-     * 终端线程继承了 SIGINT/SIGTERM 屏蔽，不会抢夺信号
-     */
-    pthread_t termTid;
-    pthread_create(&termTid, NULL, terminal_thread, NULL);
+    PRINT_INFO(h_server, "[server]:   Ctrl+C / SIGTERM to exit\n\n");
 
     /* 主线程解除屏蔽 —— 确保信号只投递到主线程 */
     pthread_sigmask(SIG_UNBLOCK, &blockMask, NULL);
 
     /* ---------------- 主循环 ----------------
      * 用 poll 替代 sleep：poll 在信号到达时立即返回 -1(EINTR)，
-     * 比 sleep 更可靠地响应信号
+     * 比 sleep 更可靠地响应信号。
+     *
+     * 采集启停由显示端的取流请求驱动：
+     *   feed 回调被调用   → 有客户端在取流 → 启动采集
+     *   超过 2s 没回调    → 客户端已停流   → 停止采集
      */
     uint32_t tick = 0;
 
     while (g_running) {
+        uint64_t now      = now_us();
+        uint64_t lastFeed = g_lastFeedUs.load(std::memory_order_relaxed);
+        int demand = (lastFeed != 0) &&
+                     (now - lastFeed < STREAM_IDLE_TIMEOUT_US);
+
+        if (demand && !g_streaming && now >= g_startRetryAfterUs) {
+            int ret = do_start_stream();
+            if (ret == 2) {
+                /* 采集起不来：告知显示端，并隔一段时间再重试 */
+                g_startRetryAfterUs = now + START_RETRY_INTERVAL_US;
+                uint8_t evt[4] = {0x00, VCIC_STATUS_ERROR, 0x00, 0x00};
+                VCIC_server_send_event(g_vcicServer, VCIC_EVENT_CAM_STATUS,
+                                       evt, sizeof(evt));
+            }
+        } else if (!demand && g_streaming) {
+            PRINT_INFO(h_server, "[server]: no stream demand for %llu ms, stop capture\n",
+                       (unsigned long long)(STREAM_IDLE_TIMEOUT_US / 1000));
+            do_stop_stream();
+            tick = 0;
+        }
+
         if (g_streaming) {
             /* 每 5 秒主动发一次 CAM_STATUS 事件 */
             if ((tick % 5) == 0 && tick > 0) {
@@ -474,8 +567,6 @@ int main(int argc, char *argv[])
     if (g_streaming) do_stop_stream();
     VCIC_server_destroy(g_vcicServer);
     g_vcicServer = NULL;
-
-    pthread_join(termTid, NULL);
 
     PRINT_INFO(h_server, "[server]: stopped, total frames=%u frags=%u bytes=%u\n",
            g_frame_cnt, g_frag_cnt, g_byte_cnt);

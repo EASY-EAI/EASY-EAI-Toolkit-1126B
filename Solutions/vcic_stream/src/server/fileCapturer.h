@@ -1,21 +1,3 @@
-/**
- * H.264/H.265 文件读取模块
- *
- * 直接从裸 AnnexB 码流文件（.h264 / .h265 / .264 / .265）读取，
- * 解析为 Access Unit（完整帧）后按指定帧率回调交付上层。
- *
- * 与 RkCapturer 接口对齐，二者在 server 端二选一使用：
- *   - FileCapturer：从文件读取（无需 camera / RK_MPI 采集管线）
- *   - RkCapturer：从 MIPI sensor 实时采集 + RK_MPI 硬件编码
- *
- * 用法：
- *   FileCapturer cap("test.h264", 30, "h264");
- *   cap.setFrameCallback(onFrame, NULL);
- *   cap.start();
- *   ...
- *   cap.stop();
- */
-
 #ifndef __FILE_CAPTURER_H__
 #define __FILE_CAPTURER_H__
 

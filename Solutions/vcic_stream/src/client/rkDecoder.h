@@ -1,18 +1,3 @@
-/**
- * RK_MPI VDEC 硬件解码模块
- *
- * 使用 RK_MPI_VDEC 接口将 H.264/H.265 码流解码为 NV12 帧，
- * 直接以 DMA-BUF fd 形式回调上层，由 display 库 zero-copy 显示。
- *
- * 用法：
- *   RkDecoder dec("h264");
- *   dec.setDecodedCallback(onDecoded, userData);
- *   dec.start();
- *   dec.pushData(h264Data, len);
- *   ...
- *   dec.stop();
- */
-
 #ifndef __RK_DECODER_H__
 #define __RK_DECODER_H__
 

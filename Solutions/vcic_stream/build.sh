@@ -23,6 +23,7 @@ make -j24
 mkdir -p "../Release"
 cp vcic_stream_server vcic_stream_client "../Release/"
 cp ../../../easyeai-api/common/log_manager_pro/log "../Release/"
+cp ../miaobiao.h264 "../Release/"
 chmod 755 ../Release -R
 
 ## copy to Board

@@ -1,10 +1,3 @@
-/**
- * 共享帧类型定义
- *
- * 将 FrameDesc_t 和 FrameCallback 类型定义抽出为共享头文件，
- * 供 RkCapturer / FileCapturer 共用，消除组件间耦合。
- */
-
 #ifndef __FRAME_TYPES_H__
 #define __FRAME_TYPES_H__
 

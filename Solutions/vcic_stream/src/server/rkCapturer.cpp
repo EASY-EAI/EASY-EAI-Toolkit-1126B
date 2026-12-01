@@ -1,20 +1,3 @@
-/**
- * RK_MPI VI + VENC 采集编码模块 —— 实现
- *
- * 3A server 模式：ISP 初始化由 rkaiq_3A.service（rkaiq_3A_server）负责，
- * 本模块只做 RK_MPI 层面的 VI + VENC + Bind。
- *
- * 流程：
- *   1. RK_MPI_SYS_Init()
- *   2. vi_init()   — 配置并使能 VI 设备 + 通道（EnableDev 触发 STREAM_START 事件，
- *                   rkaiq_3A_server 收到后自动 start ISP 3A）
- *   3. venc_init() — 创建 VENC 通道并开始接收
- *   4. RK_MPI_SYS_Bind() — 绑定 VI → VENC
- *   5. 线程循环 RK_MPI_VENC_GetStream() 获取编码码流
- *
- * 前置条件：rkaiq_3A.service 必须已启动（systemctl start rkaiq_3A.service）
- */
-
 #include "rkCapturer.h"
 
 #include <stdio.h>

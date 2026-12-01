@@ -1,25 +1,3 @@
-/**
- * RK_MPI VI + VENC 采集编码模块
- *
- * 使用 RK_MPI_* 接口从 MIPI sensor 采集视频帧，
- * 通过硬件编码器编码为 H.264/H.265 码流，回调交付上层。
- *
- * 3A server 模式：ISP 初始化由 rkaiq_3A.service 负责，
- * 本模块不调用任何 rk_aiq_uapi2_* 接口。
- *
- * 数据流：
- *   VI (sensor) ──bind──> VENC ──> GetStream 回调
- *
- * 用法：
- *   RkCapturer cap("/dev/video23", 1920, 1080, 30, "h264");
- *   cap.setFrameCallback(onFrame, NULL);
- *   cap.start();
- *   ...
- *   cap.stop();
- *
- * 前置条件：rkaiq_3A.service 必须已启动
- */
-
 #ifndef __RK_CAPTURER_H__
 #define __RK_CAPTURER_H__
 
