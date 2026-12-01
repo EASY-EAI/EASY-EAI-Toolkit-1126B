@@ -2,7 +2,7 @@
  * Copyright 2023 by Guangzhou Easy EAI Technologny Co.,Ltd.
  * website: www.easy-eai.com
  *
- * VCIC (Vehicle Camera Interface Consortium) — ISO 17215
+ * VCIC (Video Communication Interface for Cameras) — ISO 17215
  * 车载摄像头接口库公共 API
  */
 
@@ -12,6 +12,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+/* 服务 / 方法 / 事件 / 参数 ID 及编解码格式（与内部协议实现共用） */
+#include "vcic_defs.h"
+
 #if defined(__cplusplus)
 extern "C" {
 #endif
@@ -20,29 +23,40 @@ extern "C" {
  *  常量定义
  * ======================================================================== */
 
-/* 服务 / 方法 / 事件 ID */
-#define VCIC_SERVICE_ID             0x0101
-#define VCIC_INSTANCE_ID            0x0001
+/* GET_PARAM 响应总长度上限（param_id 2B + 参数值），与 Client 接收缓冲一致 */
+#define VCIC_PARAM_RESP_MAX_LEN     256
 
-#define VCIC_METHOD_START_STREAM    0x0001
-#define VCIC_METHOD_STOP_STREAM     0x0002
-#define VCIC_METHOD_SET_PARAM       0x0003
-#define VCIC_METHOD_GET_PARAM       0x0004
+/* 参数设置/查询及 Client 调用的返回码 */
+#define VCIC_ERR_PARAM_ID           (-1)     /* 参数 ID 不支持 */
+#define VCIC_ERR_PARAM_LEN          (-2)     /* 参数长度/格式错误 */
+#define VCIC_ERR_PARAM_VALUE        (-3)     /* 参数值越界 */
+#define VCIC_ERR_STATE              (-4)     /* 当前状态不允许（如取流中修改结构性参数） */
+#define VCIC_ERR_INTERNAL           (-5)     /* 回调未注册 / 内部错误 */
+#define VCIC_ERR_TRANSPORT          (-6)     /* 请求发送失败 / 超时 / 应答无效 */
 
-#define VCIC_EVENT_FRAME_LOST       0x8001
-#define VCIC_EVENT_CAM_STATUS       0x8002
+/* API 版本：高 16 位主版本，低 16 位次版本（0x00010001 即 1.1）
+ * 递增规则：新增接口时次版本 +1；删除或修改函数签名、枚举值、结构体布局时
+ * 主版本 +1；仅修复缺陷且接口不变时不递增，用发布版本号区分。 */
+#define VCIC_API_VERSION            0x00010001u
 
-/* 参数 ID（SET_PARAM / GET_PARAM 使用） */
-#define VCIC_PARAM_RESOLUTION       0x0001   /* uint16_t width, uint16_t height */
-#define VCIC_PARAM_FRAMERATE        0x0002   /* uint8_t fps */
-#define VCIC_PARAM_BITRATE          0x0003   /* uint32_t bps */
-#define VCIC_PARAM_FLIP             0x0004   /* uint8_t: 0=none, 1=H, 2=V, 3=HV */
-#define VCIC_PARAM_CODEC            0x0005   /* uint8_t: 1=H.264, 2=H.265 */
-#define VCIC_PARAM_QUALITY          0x0006   /* uint8_t: 1~10 */
+/* 数据面类型 */
+typedef enum {
+    VCIC_DATA_PLANE_AVTP = 0,   /* 默认：IEEE 1722 CVF，二层组播 */
+    VCIC_DATA_PLANE_RTP  = 1    /* RTP over UDP，支持单播/组播 */
+} VCIC_DataPlane_t;
 
-/* 编解码格式 */
-#define VCIC_CODEC_H264             0x01
-#define VCIC_CODEC_H265             0x02
+/* RTP 数据面配置（plane == VCIC_DATA_PLANE_RTP 时使用） */
+typedef struct {
+    char     dst_ip[16];      /* Server: 单播目的 IP 或组播组地址；留空则用客户端请求中的端点
+                               * Client: 可选组播组地址；留空则使用服务端应答中的端点 */
+    uint16_t dst_port;        /* Server: 目的端口，0 表示 VCIC_RTP_PORT；Client: 未使用 */
+    uint16_t local_port;      /* Server: 源端口，0 表示临时端口；Client: 接收端口，0 表示 VCIC_RTP_PORT */
+    uint8_t  payload_type;    /* 0 表示自动：H.264=96，H.265=97 */
+    uint8_t  ttl;             /* 0 表示默认（组播 16，单播 64） */
+    uint8_t  tos;
+    uint16_t mtu;             /* 0 表示 1500 */
+    uint32_t ssrc;            /* Server: 0 表示自动生成；Client: 0 表示采用服务端应答中的 SSRC */
+} VCIC_RtpConfig_t;
 
 /* 摄像头状态码 */
 #define VCIC_STATUS_OK              0x00
@@ -52,6 +66,8 @@ extern "C" {
 
 /* 默认应用端口 */
 #define VCIC_APP_PORT               30491
+/* RTP 数据面默认端口（SOME/IP 使用 30490/30491） */
+#define VCIC_RTP_PORT               30494
 
 /* ========================================================================
  *  配置结构体
@@ -60,7 +76,7 @@ extern "C" {
 /* 摄像头侧配置（SoC 端：提供视频流） */
 typedef struct {
     char     ifname[16];           /* 网络接口，如 "eth0" */
-    char     local_ip[16];         /* 本机 IP，空串则自动选择 */
+    char     local_ip[16];         /* 本机 IP，空串则按 ifname 解析本机 IPv4（无 IPv4 时 create 失败） */
     uint16_t service_id;           /* 服务 ID，通常 VCIC_SERVICE_ID */
     uint16_t instance_id;          /* 实例 ID，通常 VCIC_INSTANCE_ID */
     uint16_t app_port;             /* 应用端口，通常 VCIC_APP_PORT */
@@ -76,8 +92,8 @@ typedef struct {
     uint16_t service_id;           /* 服务 ID */
     uint16_t instance_id;          /* 实例 ID */
     uint16_t local_port;           /* 本地端口 */
-    char     server_ip[16];        /* 摄像头 SoC IP */
-    uint16_t server_port;          /* 摄像头 SoC 应用端口 */
+    char     server_ip[16];        /* 摄像头 SoC IP，空串则通过 SOME/IP-SD 自动发现 */
+    uint16_t server_port;          /* 摄像头 SoC 应用端口（自动发现时由 SD Offer 提供） */
     uint8_t  stream_id[8];         /* 数据流 ID（需与摄像头侧一致） */
     uint8_t  multicast_mac[6];     /* 组播 MAC（需与摄像头侧一致） */
 } VCIC_ClientConfig_t;
@@ -99,6 +115,38 @@ typedef int32_t (*VCIC_Event_CB)(void *pObj, uint16_t eventId,
 typedef int32_t (*VCIC_Feed_CB)(void *pObj, uint8_t **data, uint32_t *len,
                                  uint8_t *isLastFrag);
 
+/* 参数设置/查询操作类型 */
+typedef enum {
+    VCIC_PARAM_OP_SET = 0,   /* Client 下发参数 */
+    VCIC_PARAM_OP_GET = 1    /* Client 查询参数 */
+} VCIC_ParamOp_t;
+
+/*
+ * 参数回调（Server 侧）
+ *
+ * pObj     : 注册时透传的用户对象
+ * op       : SET / GET
+ * param_id : VCIC_PARAM_xxx
+ * data/len : SET 时为参数值；GET 时为 NULL/0
+ * resp     : GET 时的输出缓冲（库已预留 param_id 前缀，回调只填写参数值）；
+ *            SET 时为 NULL
+ * resp_len : 入：resp 缓冲容量；出：实际写入的参数值长度
+ *
+ * 返回 0 成功；负数使用 VCIC_ERR_xxx，库会映射回 Client。
+ * 回调在 SOME/IP 分发线程中同步调用，须尽快返回，不得阻塞等待硬件重配置。
+ */
+typedef int32_t (*VCIC_Param_CB)(void *pObj, VCIC_ParamOp_t op,
+                                 uint16_t param_id,
+                                 const uint8_t *data, uint32_t len,
+                                 uint8_t *resp, uint32_t *resp_len);
+
+/* ========================================================================
+ *  通用 API
+ * ======================================================================== */
+
+/* 返回库的 API 版本，格式见 VCIC_API_VERSION */
+uint32_t VCIC_get_api_version(void);
+
 /* ========================================================================
  *  摄像头侧 API（Server — SoC 端）
  * ======================================================================== */
@@ -114,6 +162,19 @@ typedef struct VCIC_Server VCIC_Server;
 VCIC_Server *VCIC_server_create(const VCIC_ServerConfig_t *cfg);
 
 /**
+ * 选择数据面类型（默认 VCIC_DATA_PLANE_AVTP）
+ *
+ * 必须在 start_stream 之前调用；流运行中调用返回 VCIC_ERR_STATE。
+ * plane 为 RTP 时 rtp_cfg 不能为 NULL，库会拷贝配置。
+ *
+ * @plane   : VCIC_DATA_PLANE_AVTP / VCIC_DATA_PLANE_RTP
+ * @rtp_cfg : RTP 参数（AVTP 时可传 NULL）
+ * 返回：0 成功，-1 参数/句柄无效，VCIC_ERR_STATE 当前不允许修改
+ */
+int32_t VCIC_server_set_data_plane(VCIC_Server *h, VCIC_DataPlane_t plane,
+                                   const VCIC_RtpConfig_t *rtp_cfg);
+
+/**
  * 销毁服务实例，释放所有资源
  */
 void VCIC_server_destroy(VCIC_Server *h);
@@ -126,6 +187,19 @@ void VCIC_server_destroy(VCIC_Server *h);
  * @feed_cb : 数据源回调
  */
 int32_t VCIC_server_register_feed(VCIC_Server *h, void *pObj, VCIC_Feed_CB feed_cb);
+
+/**
+ * 注册/替换参数设置与查询回调
+ *
+ * 未注册回调时，Client 的 SET_PARAM / GET_PARAM 返回 VCIC_ERR_INTERNAL。
+ * 回调在 SOME/IP 分发线程中同步调用；注册/注销与回调互斥，
+ * 但不得在回调内部调用本函数或 VCIC_server_destroy（会死锁）。
+ *
+ * @pObj : 透传给回调的用户对象
+ * @cb   : 参数回调；传 NULL 表示注销
+ * 返回：0 成功，-1 失败
+ */
+int32_t VCIC_server_register_param_cb(VCIC_Server *h, void *pObj, VCIC_Param_CB cb);
 
 /**
  * 向所有已订阅的域控推送事件通知
@@ -150,6 +224,20 @@ typedef struct VCIC_Client VCIC_Client;
  * 返回：非 NULL 成功，NULL 失败
  */
 VCIC_Client *VCIC_client_create(const VCIC_ClientConfig_t *cfg);
+
+/**
+ * 选择数据面类型（默认 VCIC_DATA_PLANE_AVTP）
+ *
+ * 必须在 start_stream 之前调用；流运行中调用返回 VCIC_ERR_STATE。
+ * RTP 单播模式要求 local_ip 或 ifname 能解析出本机 IPv4；
+ * 组播模式可将 dst_ip 填为组播组地址。
+ *
+ * @plane   : VCIC_DATA_PLANE_AVTP / VCIC_DATA_PLANE_RTP
+ * @rtp_cfg : RTP 参数（AVTP 时可传 NULL）
+ * 返回：0 成功，-1 参数/句柄无效，VCIC_ERR_STATE 当前不允许修改
+ */
+int32_t VCIC_client_set_data_plane(VCIC_Client *h, VCIC_DataPlane_t plane,
+                                   const VCIC_RtpConfig_t *rtp_cfg);
 
 /**
  * 销毁客户端实例，释放所有资源
