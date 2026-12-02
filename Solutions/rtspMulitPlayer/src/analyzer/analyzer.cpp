@@ -5,11 +5,10 @@
 //=====================   C   =====================
 #include <unistd.h>
 //=====================  PRJ  =====================
+#include "../logHandle.h"
 #include "system_opt.h"
-#include <rga/rga.h>
 #include "rga_wrapper.h"
 #include "display.h"
-#include "display_pro.h"
 
 #include "analyzer.h"
 
@@ -68,7 +67,7 @@ private:
 
 /* ======================== 分析线程 ======================== */
 /* 仅在需要做模型推理时，做一次 NV12 DMA-BUF → BGR888 RGA 转换。
- * 显示路径不经过此线程，直接走 window_commit_pro 零拷贝。 */
+ * 显示路径不经过此线程，直接走 display_overlay_commit 零拷贝。 */
 static void *imgAnalyze_thread(void *para)
 {
     Analyzer *pSelf = (Analyzer *)para;
@@ -115,33 +114,17 @@ static void *imgAnalyze_thread(void *para)
 }
 
 /* ======================== 显示线程（零拷贝） ======================== */
-/* 直接用 window_commit_pro 把 NV12 DMA-BUF fd 交给 display 库，
- * 由 display 库内部做 RGA 硬件转换 + DRM commit。
- * OSD 画框在 UI 层叠加（如需），不阻塞显示路径。 */
+/* 直接把解码输出的 NV12 DMA-BUF fd 提交到 overlay 图层，
+ * 由 display 库完成 DRM commit；无需 RGA 转换。 */
 static void *imgDisplay_thread(void *para)
 {
     Analyzer *pSelf = (Analyzer *)para;
 
-    /* 初始化 display pro（zero-copy 路径） */
-    screen_init();
-    int screenW = 0, screenH = 0, refresh = 0;
-    screen_info(&screenW, &screenH, &refresh);
-
-    display_t disp;
-    memset(&disp, 0, sizeof(disp));
-    disp.width = screenW;
-    disp.height = screenH;
-    disp_init_pro(&disp);
-
-    /* 创建全屏窗口 */
-    window_t win;
-    memset(&win, 0, sizeof(win));
-    win.zpos = 1;
-    win.win_x = 0;
-    win.win_y = 0;
-    win.win_w = screenW;
-    win.win_h = screenH;
-    int winChn = add_window_to(DISPLAY, &win);
+    /* 初始化 display overlay 图层（zero-copy 路径，支持 NV12 缩放） */
+    if (0 != display_overlay_init()) {
+        PRINT_ERROR(g_hDisplay, "display_overlay_init failed\n");
+        pthread_exit(NULL);
+    }
 
     bool bShowNoSig = true;
     int videoDuration = 30; //秒
@@ -182,22 +165,13 @@ static void *imgDisplay_thread(void *para)
             pthread_rwlock_unlock(&pEx->dmaLock);
 
             if(dmabuf_fd >= 0 && dmaW > 0 && dmaH > 0){
-                /* 零拷贝：直接把 NV12 DMA-BUF fd 交给 display */
-                display_dmabuf_frame_t frame;
-                memset(&frame, 0, sizeof(frame));
-                frame.dmabuf_fd = dmabuf_fd;
-                frame.width = dmaW;
-                frame.height = dmaH;
-                frame.pitch_bytes = dmaHor;
-                frame.rotation = 0;
-                frame.rga_format = RK_FORMAT_YCbCr_420_SP; /* NV12 */
-
-                window_commit_pro(winChn, &frame);
-                window_refresh_pro();
+                /* 零拷贝：NV12 整帧提交，由显示层缩放到整屏 */
+                if (0 != display_overlay_commit(dmabuf_fd, dmaW, dmaH,
+                                                DISPLAY_FMT_NV12, dmaHor))
+                    PRINT_ERROR(g_hDisplay, "display_overlay_commit(channel %d) failed\n", chnId);
                 bShowNoSig = true;
             }else if(bShowNoSig){
-                /* 无信号时也刷新一次（黑屏） */
-                window_refresh_pro();
+                /* 无信号时没有可提交的帧，屏幕保持上一帧内容 */
                 bShowNoSig = false;
             }
         }
@@ -205,10 +179,7 @@ static void *imgDisplay_thread(void *para)
         msleep(15);
     }
 
-    if(winChn >= 0)
-        remove_window_from(DISPLAY, winChn);
-    disp_release_pro();
-    screen_exit();
+    display_overlay_uninit();
     pthread_exit(NULL);
 }
 
@@ -247,13 +218,13 @@ Analyzer::~Analyzer()
         }else if(0 != exitCode){
             switch (exitCode) {
                 case ESRCH:
-                    fprintf(stderr, "imgAnalyze_thread exit: No thread with the given ID was found.\n");
+                    PRINT_ERROR(g_hDisplay, "imgAnalyze_thread exit: No thread with the given ID was found.\n");
                     break;
                 case EINVAL:
-                    fprintf(stderr, "imgAnalyze_thread exit: Thread is detached or already being waited on.\n");
+                    PRINT_ERROR(g_hDisplay, "imgAnalyze_thread exit: Thread is detached or already being waited on.\n");
                     break;
                 case EDEADLK:
-                    fprintf(stderr, "imgAnalyze_thread exit: Deadlock detected - thread is trying to join itself.\n");
+                    PRINT_ERROR(g_hDisplay, "imgAnalyze_thread exit: Deadlock detected - thread is trying to join itself.\n");
                     break;
             }
             continue;
@@ -268,13 +239,13 @@ Analyzer::~Analyzer()
         }else if(0 != exitCode){
             switch (exitCode) {
                 case ESRCH:
-                    fprintf(stderr, "imgDisplay_thread exit: No thread with the given ID was found.\n");
+                    PRINT_ERROR(g_hDisplay, "imgDisplay_thread exit: No thread with the given ID was found.\n");
                     break;
                 case EINVAL:
-                    fprintf(stderr, "imgDisplay_thread exit: Thread is detached or already being waited on.\n");
+                    PRINT_ERROR(g_hDisplay, "imgDisplay_thread exit: Thread is detached or already being waited on.\n");
                     break;
                 case EDEADLK:
-                    fprintf(stderr, "imgDisplay_thread exit: Deadlock detected - thread is trying to join itself.\n");
+                    PRINT_ERROR(g_hDisplay, "imgDisplay_thread exit: Deadlock detected - thread is trying to join itself.\n");
                     break;
             }
             continue;

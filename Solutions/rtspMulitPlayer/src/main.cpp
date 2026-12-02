@@ -6,14 +6,23 @@
 //======================  C  ======================
 #include <unistd.h>
 //=====================  PRJ  =====================
+#include "logHandle.h"
 #include "capturer/capturer.h"
 #include "analyzer/analyzer.h"
+
+/* ======================== 全局日志句柄 ======================== */
+log_mgr_t    g_logMgr    = LOG_MGR_INVALID;
+log_handle_t g_hMain     = LOG_HANDLE_INVALID;
+log_handle_t g_hCapture  = LOG_HANDLE_INVALID;
+log_handle_t g_hVdec     = LOG_HANDLE_INVALID;
+log_handle_t g_hAlgo     = LOG_HANDLE_INVALID;
+log_handle_t g_hDisplay  = LOG_HANDLE_INVALID;
 
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 static const SrcCfg_t SrcCfg_tab[] = {
 	{
 		.srcType   = "rtsp",
-		.loaction  = "rtsp://192.168.3.141:8554/live/0",
+		.loaction  = "rtsp://192.168.100.164:8554/test0",
 		.videoEncType = "h264",
 		.audioEncType = "null",
 	},
@@ -44,15 +53,24 @@ static const SrcCfg_t SrcCfg_tab[] = {
 int main(int argc, char **argv)
 {
     int ret = -1;
+
+    /* ===== 0. 初始化日志系统 ===== */
+    g_logMgr    = log_manager_init("/userdata/logs/rtspMulitPlayer.ini");
+    g_hMain     = log_register(g_logMgr, LOG_MODULE_MAIN);
+    g_hCapture  = log_register(g_logMgr, LOG_MODULE_CAPTURE);
+    g_hVdec     = log_register(g_logMgr, LOG_MODULE_VDEC);
+    g_hAlgo     = log_register(g_logMgr, LOG_MODULE_ALGO);
+    g_hDisplay  = log_register(g_logMgr, LOG_MODULE_DISPLAY);
+
     int chnNums = ARRAY_SIZE(SrcCfg_tab);
     if(chnNums <= 0){
         return -1;
     }
-    
+
     /* Initialize algotithm model */
     ret = analyzer_init(chnNums);
     if(0 != ret){
-        printf("Initialize algotithm model faild ! ret = %d\n", ret);
+        PRINT_ERROR(g_hMain, "Initialize algotithm model faild ! ret = %d\n", ret);
         return ret;
     }
 
@@ -71,7 +89,7 @@ int main(int argc, char **argv)
         pCapturer[i] = new Capturer(i, SrcCfg_tab[i]);
         if(pCapturer[i]){
             if(0 != pCapturer[i]->init()){
-                printf("playChn[%d] init faild\n", i);
+                PRINT_ERROR(g_hCapture, "playChn[%d] init faild\n", i);
                 delete pCapturer[i];
                 pCapturer[i] = NULL;
             }

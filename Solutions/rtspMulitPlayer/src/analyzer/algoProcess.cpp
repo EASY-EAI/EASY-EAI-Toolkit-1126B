@@ -3,6 +3,7 @@
 //=====================   C   =====================
 #include <unistd.h>
 //=====================  PRJ  =====================
+#include "../logHandle.h"
 #include "algoProcess.h"
 
 static bool g_Algorithm_is_NotReady = true;
@@ -46,9 +47,9 @@ ChnResult_t algorithm_process(int chnId, Mat image)
 		return chnResult;
 	}
 	
-	printf("\n>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>\n");
-    printf("===[channel]--[%d]:\n", chnId);
-	printf("============person number : %d\n", resultNum);
+	PRINT_INFO(g_hAlgo, "\n>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>\n"
+	                    "===[channel]--[%d]:\n"
+	                    "============person number : %d\n", chnId, resultNum);
     chnResult.algoRes[0].resNumber = resultNum;
     memcpy(&chnResult.algoRes[0].detect_Group, &detect_result_group, sizeof(detect_result_group));
 

@@ -23,7 +23,7 @@
 #include <unistd.h>
 #include <time.h>
 
-#include "log_manager_pro.h"
+#include "../logHandle.h"
 
 #include "rk_mpi_sys.h"
 #include "rk_mpi_vdec.h"
@@ -31,18 +31,6 @@
 #include "rk_mpi_mb.h"
 
 #define VDEC_CHN_ID  0
-
-/* ======================== 日志句柄 ======================== */
-static log_mgr_t    s_mgr  = LOG_MGR_INVALID;
-static log_handle_t s_hLog = LOG_HANDLE_INVALID;
-static log_handle_t getLogHandle()
-{
-    if (s_hLog < 0) {
-        if (s_mgr < 0) s_mgr = log_manager_init("/userdata/logs/rtspMulitPlayer.ini");
-        s_hLog = log_register(s_mgr, "rkdec");
-    }
-    return s_hLog;
-}
 
 /* ======================== 构造 / 析构 ======================== */
 
@@ -99,15 +87,13 @@ int RkDecoder::vdecInit()
 
     int ret = RK_MPI_VDEC_CreateChn(VDEC_CHN_ID, &vdec_chn_attr);
     if (ret != RK_SUCCESS) {
-        fprintf(stderr, "[rkdec] RK_MPI_VDEC_CreateChn fail 0x%x\n", ret);
-        PRINT_ERROR(getLogHandle(), "RK_MPI_VDEC_CreateChn fail %x\n", ret);
+        PRINT_ERROR(g_hVdec, "RK_MPI_VDEC_CreateChn fail %x\n", ret);
         return -1;
     }
 
     ret = RK_MPI_VDEC_StartRecvStream(VDEC_CHN_ID);
     if (ret != RK_SUCCESS) {
-        fprintf(stderr, "[rkdec] RK_MPI_VDEC_StartRecvStream fail 0x%x\n", ret);
-        PRINT_ERROR(getLogHandle(), "RK_MPI_VDEC_StartRecvStream fail %x\n", ret);
+        PRINT_ERROR(g_hVdec, "RK_MPI_VDEC_StartRecvStream fail %x\n", ret);
         RK_MPI_VDEC_DestroyChn(VDEC_CHN_ID);
         return -1;
     }
@@ -140,7 +126,7 @@ void *RkDecoder::getFrameThread(void *para)
     uint32_t timeout_cnt = 0;
     uint32_t getframe_cnt = 0;
 
-    PRINT_INFO(getLogHandle(), "getFrame thread started\n");
+    PRINT_INFO(g_hVdec, "getFrame thread started\n");
 
     while (self->mRunning) {
         memset(&sFrame, 0, sizeof(VIDEO_FRAME_INFO_S));
@@ -151,7 +137,7 @@ void *RkDecoder::getFrameThread(void *para)
             /* 检查是否 EOS */
             if ((sFrame.stVFrame.u32FrameFlag & (RK_U32)FRAME_FLAG_SNAP_END) == (RK_U32)FRAME_FLAG_SNAP_END) {
                 RK_MPI_VDEC_ReleaseFrame(VDEC_CHN_ID, &sFrame);
-                PRINT_INFO(getLogHandle(), "reach eos frame\n");
+                PRINT_INFO(g_hVdec, "reach eos frame\n");
                 continue;
             }
 
@@ -173,21 +159,21 @@ void *RkDecoder::getFrameThread(void *para)
             RK_MPI_VDEC_ReleaseFrame(VDEC_CHN_ID, &sFrame);
 
             if ((getframe_cnt % 30) == 0) {
-                PRINT_DEBUG(getLogHandle(), "getFrame alive: cnt=%u %dx%d fd=%d\n",
+                PRINT_DEBUG(g_hVdec, "getFrame alive: cnt=%u %dx%d fd=%d\n",
                             getframe_cnt, width, height, fd);
             }
         } else {
             /* GetFrame 超时或出错，打印日志帮助诊断 */
             timeout_cnt++;
             if (timeout_cnt == 1) {
-                PRINT_WARN(getLogHandle(), "VDEC_GetFrame timeout/error ret=0x%x (first occurrence)\n", ret);
+                PRINT_WARN(g_hVdec, "VDEC_GetFrame timeout/error ret=0x%x (first occurrence)\n", ret);
             } else if (timeout_cnt % 10 == 0) {
-                PRINT_WARN(getLogHandle(), "VDEC_GetFrame timeout/error ret=0x%x (count=%u)\n", ret, timeout_cnt);
+                PRINT_WARN(g_hVdec, "VDEC_GetFrame timeout/error ret=0x%x (count=%u)\n", ret, timeout_cnt);
             }
         }
     }
 
-    PRINT_DEBUG(getLogHandle(), "getFrame thread exiting (cnt=%u)\n", getframe_cnt);
+    PRINT_DEBUG(g_hVdec, "getFrame thread exiting (cnt=%u)\n", getframe_cnt);
     return NULL;
 }
 
@@ -198,7 +184,7 @@ void *RkDecoder::pushThread(void *para)
     uint32_t push_cnt = 0;
     uint32_t send_fail_cnt = 0;
 
-    PRINT_INFO(getLogHandle(), "push thread started\n");
+    PRINT_INFO(g_hVdec, "push thread started\n");
 
     while (self->mRunning) {
         /* 等待队列有数据，超时 500ms 以便检查 mRunning */
@@ -232,7 +218,7 @@ void *RkDecoder::pushThread(void *para)
         MB_BLK mb_blk;
         int ret = RK_MPI_MMZ_Alloc(&mb_blk, item.len, 0);
         if (ret != RK_SUCCESS) {
-            PRINT_ERROR(getLogHandle(), "RK_MPI_MMZ_Alloc fail %x (len=%u)\n", ret, item.len);
+            PRINT_ERROR(g_hVdec, "RK_MPI_MMZ_Alloc fail %x (len=%u)\n", ret, item.len);
             free(item.data);
             continue;
         }
@@ -259,7 +245,7 @@ void *RkDecoder::pushThread(void *para)
         ret = RK_MPI_VDEC_SendStream(VDEC_CHN_ID, &vdec_stream, 100);
         if (ret != RK_SUCCESS) {
             send_fail_cnt++;
-            PRINT_WARN(getLogHandle(), "RK_MPI_VDEC_SendStream fail/timeout 0x%x (len=%u)\n", ret, item.len);
+            PRINT_WARN(g_hVdec, "RK_MPI_VDEC_SendStream fail/timeout 0x%x (len=%u)\n", ret, item.len);
         }
 
         RK_MPI_MMZ_Free(mb_blk);
@@ -270,12 +256,12 @@ void *RkDecoder::pushThread(void *para)
             pthread_mutex_lock(&self->m_pushMutex);
             qsize = (int)self->m_pushQueue.size();
             pthread_mutex_unlock(&self->m_pushMutex);
-            PRINT_DEBUG(getLogHandle(), "pushThread alive: cnt=%u qsize=%d send_fail=%u\n",
+            PRINT_DEBUG(g_hVdec, "pushThread alive: cnt=%u qsize=%d send_fail=%u\n",
                         push_cnt, qsize, send_fail_cnt);
         }
     }
 
-    PRINT_DEBUG(getLogHandle(), "push thread exiting (cnt=%u send_fail=%u)\n", push_cnt, send_fail_cnt);
+    PRINT_DEBUG(g_hVdec, "push thread exiting (cnt=%u send_fail=%u)\n", push_cnt, send_fail_cnt);
     return NULL;
 }
 
@@ -296,29 +282,26 @@ int RkDecoder::start()
     /* 1. RK_MPI_SYS_Init */
     int ret = RK_MPI_SYS_Init();
     if (ret != RK_SUCCESS) {
-        fprintf(stderr, "[rkdec] RK_MPI_SYS_Init fail 0x%x\n", ret);
-        PRINT_ERROR(getLogHandle(), "RK_MPI_SYS_Init fail %x\n", ret);
+        PRINT_ERROR(g_hVdec, "RK_MPI_SYS_Init fail %x\n", ret);
         return -1;
     }
     mSysInited = true;
-    fprintf(stderr, "[rkdec] RK_MPI_SYS_Init OK\n");
+    PRINT_INFO(g_hVdec, "RK_MPI_SYS_Init OK\n");
 
     /* 2. VDEC 初始化 */
     if (vdecInit() != 0) {
-        fprintf(stderr, "[rkdec] vdecInit failed\n");
+        PRINT_ERROR(g_hVdec, "vdecInit failed\n");
         cleanup();
         return -1;
     }
-    fprintf(stderr, "[rkdec] VDEC init OK\n");
+    PRINT_INFO(g_hVdec, "VDEC init OK\n");
 
     mRunning = true;
     pthread_create(&mGetTid, NULL, getFrameThread, this);
     pthread_create(&mPushTid, NULL, pushThread, this);
 
-    fprintf(stderr, "[rkdec] RkDecoder started: fmt=%s %dx%d\n",
-           mFmt.c_str(), mWidth, mHeight);
-    PRINT_INFO(getLogHandle(), "RkDecoder started: fmt=%s %dx%d\n",
-           mFmt.c_str(), mWidth, mHeight);
+    PRINT_INFO(g_hVdec, "RkDecoder started: fmt=%s %dx%d\n",
+               mFmt.c_str(), mWidth, mHeight);
 
     return 0;
 }
@@ -361,7 +344,7 @@ void RkDecoder::stop()
 
     cleanup();
 
-    PRINT_INFO(getLogHandle(), "RkDecoder stopped\n");
+    PRINT_INFO(g_hVdec, "RkDecoder stopped\n");
 }
 
 /* ======================== flushPushQueue ======================== */
@@ -388,7 +371,7 @@ int RkDecoder::pushData(const uint8_t *data, uint32_t len)
     /* 拷贝一份数据入队列 */
     uint8_t *buf = (uint8_t *)malloc(len);
     if (!buf) {
-        PRINT_ERROR(getLogHandle(), "pushData malloc fail (len=%u)\n", len);
+        PRINT_ERROR(g_hVdec, "pushData malloc fail (len=%u)\n", len);
         return -1;
     }
     memcpy(buf, data, len);
@@ -404,7 +387,7 @@ int RkDecoder::pushData(const uint8_t *data, uint32_t len)
         PushItem &old = m_pushQueue.front();
         free(old.data);
         m_pushQueue.pop();
-        PRINT_WARN(getLogHandle(), "push queue full, dropped old frame (qsize=%d)\n", PUSH_QUEUE_MAX);
+        PRINT_WARN(g_hVdec, "push queue full, dropped old frame (qsize=%d)\n", PUSH_QUEUE_MAX);
     }
 
     m_pushQueue.push(item);

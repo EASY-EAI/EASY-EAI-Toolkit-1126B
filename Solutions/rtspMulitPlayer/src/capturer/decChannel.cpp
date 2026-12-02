@@ -16,6 +16,7 @@
 #include "rk_mpi_mmz.h"
 #include "rk_mpi_mb.h"
 //=====================  PRJ  =====================
+#include "../logHandle.h"
 #include "decChannel.h"
 #include "rkDecoder.h"
 #include "../analyzer/analyzer.h"
@@ -69,15 +70,15 @@ void DecChannel::onRtspEvent(RtspClient *client,
                             "RECONNECTING", "ERROR"};
     int idx = (int)event;
     if (idx < 0 || idx > 4) idx = 4;
-    fprintf(stderr, "[decChn:%d] RTSP event: %s\n",
-            self ? self->mChnId : -1, evtStr[idx]);
+    PRINT_INFO(g_hCapture, "[decChn:%d] RTSP event: %s\n",
+               self ? self->mChnId : -1, evtStr[idx]);
 }
 
 /* ======================== Decoder callback（零拷贝） ======================== */
 /* RkDecoder delivers NV12 frames as DMA-BUF fd。
  * 直接将 fd 传递给 analyzer 的零拷贝接口 videoDmaHandle，
  * 由 analyzer 内部：
- *   - 显示路径：window_commit_pro 直接用 fd 做 RGA+DRM（零拷贝）
+ *   - 显示路径：display_overlay_commit 直接用 fd 送 DRM（零拷贝）
  *   - 分析路径：仅做一次 NV12→BGR888 RGA 转换供模型推理
  * 不再做任何 malloc/memcpy/munmap。 */
 void DecChannel::onDecoded(int dmabuf_fd, int width, int height,
@@ -106,13 +107,13 @@ int DecChannel::init()
     mpDecoder = new RkDecoder(mStrVideoFmt);
     mpDecoder->setDecodedCallback(onDecoded, this);
     if (mpDecoder->start() != 0) {
-        fprintf(stderr, "[decChn:%d] RkDecoder start failed\n", mChnId);
+        PRINT_ERROR(g_hVdec, "[decChn:%d] RkDecoder start failed\n", mChnId);
         delete mpDecoder;
         mpDecoder = NULL;
         return -1;
     }
-    fprintf(stderr, "[decChn:%d] RkDecoder started (fmt=%s)\n",
-            mChnId, mStrVideoFmt.c_str());
+    PRINT_INFO(g_hVdec, "[decChn:%d] RkDecoder started (fmt=%s)\n",
+               mChnId, mStrVideoFmt.c_str());
 
     /* 2. Create RtspClient with auto-reconnect enabled */
     RtspClientConfig cfg;
@@ -130,15 +131,15 @@ int DecChannel::init()
                                         onRtspFrame, this,
                                         onRtspEvent, this);
     if (!mpRtspClient) {
-        fprintf(stderr, "[decChn:%d] RtspClient_Create failed\n", mChnId);
+        PRINT_ERROR(g_hCapture, "[decChn:%d] RtspClient_Create failed\n", mChnId);
         mpDecoder->stop();
         delete mpDecoder;
         mpDecoder = NULL;
         return -1;
     }
 
-    fprintf(stderr, "[decChn:%d] RtspClient created (url=%s)\n",
-            mChnId, mStrUrl.c_str());
+    PRINT_INFO(g_hCapture, "[decChn:%d] RtspClient created (url=%s)\n",
+               mChnId, mStrUrl.c_str());
     bObjIsInited = true;
     return 0;
 }
