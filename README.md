@@ -34,6 +34,8 @@
 > * 更新【开发实例】
 >     * [更新] vcic_stream（支持 RTP 数据面、自动发现、参数控制）
 >     * [更新] rtspIPCamera（移除 OSD 人员检测叠加，改为 VI 直连 VENC 推流）
+>     * [更新] rtspMulitPlayer（统一日志句柄，显示改用 overlay 零拷贝接口）
+>     * [更新] app-bsd（启用 BSD 推理，整屏常驻画布叠加检测框）
 >
 > 2026-10-24 :
 > * 更新 easyeai-api

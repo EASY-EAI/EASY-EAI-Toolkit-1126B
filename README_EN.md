@@ -35,6 +35,8 @@ important update log:
 > * update Solution
 >     * [update] vcic_stream (support RTP data plane, SD auto discovery and parameter control)
 >     * [update] rtspIPCamera (remove person-detect OSD overlay, stream VI straight to VENC)
+>     * [update] rtspMulitPlayer (unify log handles, switch display to overlay zero-copy API)
+>     * [update] app-bsd (enable BSD inference, overlay detections on a resident canvas)
 >
 > 2026-10-24 :
 > * update easyeai-api
