@@ -27,6 +27,11 @@ important update log:
 > * update easyeai-api
 >     * netProtocol_api
 >         * [update] vcic (add RTP data plane and camera parameter callback API)
+>         * [update] rtsp_client (SETUP on SDP control URL, add keepalive)
+>     * media_api
+>         * [update] display (rewrite with connector/plane enumeration API)
+> * update Demo
+>     * [update] media-display (adapt to new display API)
 > * update Solution
 >     * [update] vcic_stream (support RTP data plane, SD auto discovery and parameter control)
 >     * [update] rtspIPCamera (remove person-detect OSD overlay, stream VI straight to VENC)

@@ -26,6 +26,11 @@
 > * 更新 easyeai-api
 >     * 网络协议组件api
 >         * [更新] vcic（新增 RTP 数据面、摄像头参数回调接口）
+>         * [更新] rtsp_client（SETUP 改用 SDP control 地址，新增保活）
+>     * 多媒体组件api
+>         * [更新] display（重写为连接器/图层枚举接口）
+> * 新增【Api单例】
+>     * [更新] media-display（适配新版 display 接口）
 > * 更新【开发实例】
 >     * [更新] vcic_stream（支持 RTP 数据面、自动发现、参数控制）
 >     * [更新] rtspIPCamera（移除 OSD 人员检测叠加，改为 VI 直连 VENC 推流）
