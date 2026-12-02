@@ -17,8 +17,9 @@ set(DISPLAY_INCLUDE_DIRS
     )
 
 # c/c++ flags
-set(DISPLAY_LIBS 
-    display 
-    rga 
-    drm 
+set(DISPLAY_LIBS
+    display
+    log_manager_pro
+    rga
+    drm
     )
