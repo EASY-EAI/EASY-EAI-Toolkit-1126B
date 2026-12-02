@@ -23,6 +23,14 @@ How to use：
 
 important update log:
 ---
+> 2026-12-02 :
+> * update easyeai-api
+>     * netProtocol_api
+>         * [update] vcic (add RTP data plane and camera parameter callback API)
+> * update Solution
+>     * [update] vcic_stream (support RTP data plane, SD auto discovery and parameter control)
+>     * [update] rtspIPCamera (remove person-detect OSD overlay, stream VI straight to VENC)
+>
 > 2026-10-24 :
 > * update easyeai-api
 >     * algorithm_api
