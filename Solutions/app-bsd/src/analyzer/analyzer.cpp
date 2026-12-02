@@ -2,13 +2,15 @@
 #include <string>
 #include <list>
 //=====================   C   =====================
+#include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include "system.h"
 //=====================  PRJ  =====================
 #include "system_opt.h"
-#include "log_manager.h"
 #include "rga_wrapper.h"
-#include "display.h"
-
+#include "display_pro.h"
 #include "analyzer.h"
 
 using namespace cv;
@@ -26,65 +28,63 @@ static Scalar colorArray[10]={
     Scalar(0,255,0,255),
     Scalar(0,0,255,255),
 };
-static int plot_one_box(Mat src, int x1, int x2, int y1, int y2, char *label, char colour)
+
+/**
+ * 用一次 RGA blit 完成 270° 旋转 + 缩放到窗口 + BGR888→BGRA，直接写进画布窗口区域。
+ * src 是 VI 帧经 RGA 转出的 BGR888 dma-buf，dst 是整屏画布 dma-buf。
+ */
+static bool rgaBlitToWindow(int srcFd, int srcW, int srcH,
+                            int dstFd, int dstW, int dstH, const Rect &rect)
 {
-    int tl = round(0.002 * (src.rows + src.cols) / 2) + 1;
-    rectangle(src, cv::Point(x1, y1), cv::Point(x2, y2), colorArray[(unsigned char)colour], 3);
+    rga_info_t src, dst;
 
-    int tf = max(tl -1, 1);
+    memset(&src, 0, sizeof(rga_info_t));
+    src.fd = srcFd;
+    src.mmuFlag = 1;
+    src.rotation = HAL_TRANSFORM_ROT_270;
+    rga_set_rect(&src.rect, 0, 0, srcW, srcH, srcW, srcH, RK_FORMAT_BGR_888);
 
-    int base_line = 0;
-    cv::Size t_size = getTextSize(label, FONT_HERSHEY_SIMPLEX, (float)tl/3, tf, &base_line);
-    int x3 = x1 + t_size.width;
-    int y3 = y1 - t_size.height - 3;
+    memset(&dst, 0, sizeof(rga_info_t));
+    dst.fd = dstFd;
+    dst.mmuFlag = 1;
+    rga_set_rect(&dst.rect, rect.x, rect.y, rect.width, rect.height,
+                 dstW, dstH, RK_FORMAT_BGRA_8888);
 
-    rectangle(src, cv::Point(x1, y1), cv::Point(x3, y3), colorArray[(unsigned char)colour], -1);
-    putText(src, label, cv::Point(x1, y1 - 2), FONT_HERSHEY_SIMPLEX, (float)tl/3, cv::Scalar(255, 255, 255, 255), tf, 8);
-    return 0;
+    return 0 == c_RkRgaBlit(&src, &dst, NULL);
 }
-static void paint_algorithm_result(Mat image, ChnResult_t result)
+
+/**
+ * 在画布窗口区域上绘制算法结果。源图先做 90° 逆时针旋转再缩放到窗口，
+ * 因此框坐标按 (x, y) -> (y, W-1-x) 变换后再乘缩放比例。
+ */
+static void paint_algorithm_result(Mat &canvas, const Rect &rect,
+                                   ChnResult_t result, int srcW, int srcH)
 {
-    // 把算法结果绘制在图像上
+    if (srcW <= 0 || srcH <= 0) {
+        return;
+    }
+
+    const double sx = (double)rect.width / (double)srcH;
+    const double sy = (double)rect.height / (double)srcW;
     char text[256];
-    for (int algoIndex = 0; algoIndex < ALGOMAXNUM; algoIndex++){
+
+    for (int algoIndex = 0; algoIndex < ALGOMAXNUM; algoIndex++) {
         for (int j = 0; j < result.algoRes[algoIndex].resNumber; j++) {
             detect_result_t *det_result = &(result.algoRes[algoIndex].detect_Group.results[j]);
-            if( det_result->prop < 0.4) {
+            if (det_result->prop < 0.4) {
                 continue;
             }
-            
-            // 标出识别目标框
-            sprintf(text, "%s %.1f%%", det_result->name, det_result->prop * 100);
-#if 0
-            printf("%s @ (%d %d %d %d) %f\n", det_result->name, det_result->box.left, det_result->box.top,
-                   det_result->box.right, det_result->box.bottom, det_result->prop);
-#endif
-            int x1 = det_result->box.left;
-            int y1 = det_result->box.top;
-            int x2 = det_result->box.right;
-            int y2 = det_result->box.bottom;
-            // 标出识别目标定位标记
-            plot_one_box(image, x1, x2, y1, y2, text, j%10);
-        }
-    }
-}
 
-/** OpenCV BGRA (Mat CV_8UC4) -> DMA 缓冲区 ABGR8888，按行写入（支持 pitch >= width*4） */
-static void copy_bgra_mat_to_abgr8888(const Mat &bgra, void *abgr_dst, int dst_pitch_bytes)
-{
-    CV_Assert(bgra.type() == CV_8UC4);
-    const int h = bgra.rows, w = bgra.cols;
-    auto *dst_base = static_cast<uint8_t *>(abgr_dst);
-    for (int y = 0; y < h; y++) {
-        const uint8_t *src = bgra.ptr<uint8_t>(y);
-        uint8_t *dst = dst_base + (size_t)y * dst_pitch_bytes;
-        for (int x = 0; x < w; x++) {
-            dst[0] = src[3];
-            dst[1] = src[0];
-            dst[2] = src[1];
-            dst[3] = src[2];
-            src += 4;
-            dst += 4;
+            cv::Point p1(rect.x + (int)lround(det_result->box.top * sx),
+                         rect.y + (int)lround((srcW - 1 - det_result->box.left) * sy));
+            cv::Point p2(rect.x + (int)lround(det_result->box.bottom * sx),
+                         rect.y + (int)lround((srcW - 1 - det_result->box.right) * sy));
+
+            rectangle(canvas, p1, p2, colorArray[j % 10], 2);
+
+            sprintf(text, "%s %.1f%%", det_result->name, det_result->prop * 100);
+            putText(canvas, text, cv::Point(p1.x, p1.y - 4),
+                    FONT_HERSHEY_SIMPLEX, 0.5, Scalar(255, 255, 255, 255), 1, 8);
         }
     }
 }
@@ -98,7 +98,7 @@ public:
 
     static Analyzer *instance() { return m_pSelf; }
     static void createAnalyzer(int32_t maxChn);
-    
+
     // --视频资源处理
     // 1.更新某路[视频]通道图像数据
     int32_t upDateVideoChannel(int chnId, char *imgData, ImgDesc_t imgDesc);
@@ -112,11 +112,10 @@ public:
     // 1.更新某路[音频]通道数据
     // 2.取某路[音频]通道数据地址
     // 3.取某路[音频]通道的分析结果
-    
+
 
     bool mAnalyzeThreadWorking;
     bool mDisplayThreadWorking;
-    bool mPaintBoxThreadWorking;
     pthread_mutex_t mVideoChnLock;
     //pthread_mutex_t mAudioChnLock;
     int32_t mMaxChnNum;
@@ -130,10 +129,10 @@ protected:
     //int32_t releaseAudioChnObject(aChnObject *pObj);
     //int32_t delAllAudioChannel();
 
-    
+
 private:
     static Analyzer *m_pSelf;
-    
+
     // 解码器输出数据 - RGB格式
 	std::list<vChnObject*> m_VideoChannellist;
 	//std::list<aChnObject*> m_MediaAudioChannellist;
@@ -155,12 +154,12 @@ static void *imgAnalyze_thread(void *para)
             msleep(5);
             break;
         }
-        
+
         if(NULL == pSelf){
             msleep(5);
             break;
         }
-        
+
         vChnObject *pVideoObj = pSelf->getVideoChnObject(chnId);
         if(pVideoObj){
             // 取出待分析图像
@@ -170,205 +169,229 @@ static void *imgAnalyze_thread(void *para)
 
             // 此步骤操作会比较耗时，因此在给pVideoObj->chnResult赋值时需要重新判断pVideoObj是否存在
             result = algorithm_process(chnId, image);
-        }        
+        }
         pVideoObj = pSelf->getVideoChnObject(chnId);
         if(pVideoObj){
             // 其实这里还是有可能会在切(不同分辨率)流时，会导致应用崩溃
             memcpy(&pVideoObj->chnResult, &result, sizeof(ChnResult_t));
         }
-        
+
         chnId++;
         chnId%=pSelf->mMaxChnNum;
         msleep(20);
     }
-    
+
     pthread_exit(NULL);
+}
+
+typedef struct {
+    DispDev_t dev;
+    int connIndex;
+    int planeHandle;
+    int screenWidth;
+    int screenHeight;
+    int bufHandle;
+    int bufFd;
+    void *bufMap;
+    size_t bufSize;
+} DisplayCtx_t;
+
+static int initDisplay(DisplayCtx_t *ctx)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->connIndex = -1;
+    ctx->planeHandle = -1;
+    ctx->bufHandle = -1;
+    ctx->bufFd = -1;
+
+    if (0 != disp_init(&ctx->dev)) {
+        fprintf(stderr, "disp_init failed\n");
+        return -1;
+    }
+
+    // 与 display_primary_init 的选择策略一致：第一个可用连接器的 primary 图层
+    int planeId = 0;
+    for (int i = 0; i < ctx->dev.connectorCount && ctx->connIndex < 0; i++) {
+        if (!ctx->dev.connectors[i].enabled)
+            continue;
+        for (int p = 0; p < ctx->dev.connectors[i].planeCount; p++) {
+            if (ctx->dev.connectors[i].planes[p].type == DISP_PLANE_TYPE_PRIMARY) {
+                ctx->connIndex = i;
+                planeId = ctx->dev.connectors[i].planes[p].id;
+                break;
+            }
+        }
+    }
+    if (ctx->connIndex < 0) {
+        fprintf(stderr, "no usable connector with primary plane\n");
+        disp_uninit(&ctx->dev);
+        return -1;
+    }
+
+    ctx->planeHandle = disp_init_planes(ctx->dev.connectors[ctx->connIndex].index, planeId);
+    if (ctx->planeHandle < 0) {
+        fprintf(stderr, "disp_init_planes failed\n");
+        disp_uninit(&ctx->dev);
+        return -1;
+    }
+
+    ctx->screenWidth = ctx->dev.connectors[ctx->connIndex].screenWidth;
+    ctx->screenHeight = ctx->dev.connectors[ctx->connIndex].screenHeight;
+
+    ctx->bufSize = (size_t)ctx->screenWidth * ctx->screenHeight * 4;
+    if (0 != alloc_dmabuf(ctx->bufSize, &ctx->bufFd, &ctx->bufMap)) {
+        fprintf(stderr, "alloc_dmabuf failed (%zu bytes)\n", ctx->bufSize);
+        disp_uninit_planes(ctx->planeHandle);
+        disp_uninit(&ctx->dev);
+        return -1;
+    }
+
+    /*
+     * 显示缓冲区只登记一次并保持存活：display_primary_commit 每帧导入后立即
+     * 释放 framebuffer，本平台上会导致图层被摘下（画面不可见），因此直接用
+     * display_pro 的常驻导入接口。
+     */
+    DispImportDesc_t desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.dmabuf_fd = ctx->bufFd;
+    desc.width = ctx->screenWidth;
+    desc.height = ctx->screenHeight;
+    desc.format = DISP_PIX_FMT_XRGB8888;
+    desc.pitches[0] = (uint32_t)ctx->screenWidth * 4;
+    ctx->bufHandle = disp_import_dmabuf(&desc);
+    if (ctx->bufHandle < 0) {
+        fprintf(stderr, "disp_import_dmabuf failed\n");
+        munmap(ctx->bufMap, ctx->bufSize);
+        close(ctx->bufFd);
+        disp_uninit_planes(ctx->planeHandle);
+        disp_uninit(&ctx->dev);
+        return -1;
+    }
+
+    disp_plane_set_zpos(ctx->planeHandle, 0);
+    disp_plane_set_src_region(ctx->planeHandle, 0, 0, ctx->screenWidth, ctx->screenHeight);
+    disp_plane_set_crtc_region(ctx->planeHandle, 0, 0, ctx->screenWidth, ctx->screenHeight);
+    return 0;
+}
+
+static void releaseDisplay(DisplayCtx_t *ctx)
+{
+    if (ctx->bufHandle >= 0)
+        disp_free_buffer(ctx->bufHandle);
+    if (ctx->bufFd >= 0) {
+        munmap(ctx->bufMap, ctx->bufSize);
+        close(ctx->bufFd);
+    }
+    if (ctx->planeHandle >= 0)
+        disp_uninit_planes(ctx->planeHandle);
+    disp_uninit(&ctx->dev);
+
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->connIndex = -1;
+    ctx->planeHandle = -1;
+    ctx->bufHandle = -1;
+    ctx->bufFd = -1;
 }
 
 static void *imgDisplay_thread(void *para)
 {
     Analyzer *pSelf = (Analyzer *)para;
 
-	// 1.初始化屏幕硬件，并创建display区域
-	int sw = 0, sh = 0, refresh = 0;
-	if (0 == screen_info(&sw, &sh, &refresh)){
-		display_t display_dev = {0, 0, sw, sh};
-		if (0 != disp_init_pro(&display_dev)) {
-            pthread_exit(NULL);
-		}
-	}
+    DisplayCtx_t ctx;
+    if (0 != initDisplay(&ctx))
+        pthread_exit(NULL);
 
-    // 2.向display区域添加4个窗口
-    int win_width = sw/2,  cols = 2/*行数*/;
-    int win_height = sh/2, rows = 2/*列数*/;
-	for (int i = 0; i < pSelf->mMaxChnNum; i++) {
-		window_t win = {0};
-		win.zpos = i;
-		win.win_x = (i%cols)*win_width;
-		win.win_y = (i/rows)*win_height;
-		win.win_w = win_width;
-		win.win_h = win_height;
-		if (add_window_to(DISPLAY, &win) < 0) {
-			fprintf(stderr, "add_window_to DISPLAY chn %d failed\n", i);
-		}
-	}
-    
     // --无信号通道显示内容
-    bool bShowNoSig = true;
     Mat noSignal_img = imread("./noSignal.jpg", 1);
-    
-    int chnId = 0;
-    //Mat image = Mat(1080/*height*/, 1920/*width*/, CV_8UC3);
-	display_dmabuf_frame_t frame;
+
+    // 2x2 宫格布局
+    const int cols = 2, rows = 2;
+    int win_width = ctx.screenWidth / cols;
+    int win_height = ctx.screenHeight / rows;
+    Mat canvas(ctx.screenHeight, ctx.screenWidth, CV_8UC4, ctx.bufMap);
+
+    /* 无信号图案只在启动时缩放到窗口尺寸一次，运行期仅做一次贴图 */
+    Mat noSignal_win;
+    if (!noSignal_img.empty()) {
+        Mat rotated, scaled;
+        cv::rotate(noSignal_img, rotated, cv::ROTATE_90_COUNTERCLOCKWISE);
+        cv::resize(rotated, scaled, Size(win_width, win_height), 0, 0, INTER_LINEAR);
+        cv::cvtColor(scaled, noSignal_win, COLOR_BGR2BGRA);
+    }
+
+    const int maxChn = pSelf->mMaxChnNum < 32 ? pSelf->mMaxChnNum : 32;
+    bool chnHadVideo[32] = {false};
+
+    /* 背景只在启动时画一次，之后每帧只覆盖有视频的窗口 */
+    canvas.setTo(Scalar(0, 0, 0, 0));
+    if (!noSignal_win.empty()) {
+        for (int chnId = 0; chnId < maxChn; chnId++) {
+            int win_x = (chnId % cols) * win_width;
+            int win_y = (chnId / cols) * win_height;
+            if (win_x + win_width > ctx.screenWidth || win_y + win_height > ctx.screenHeight)
+                break;
+            noSignal_win.copyTo(canvas(Rect(win_x, win_y, win_width, win_height)));
+        }
+    }
+
     pSelf->mDisplayThreadWorking = true;
     while(1){
         if(!pSelf->mDisplayThreadWorking){
             msleep(5);
             break;
         }
-        
+
         if(NULL == pSelf){
             msleep(5);
             break;
         }
-        
-        for(chnId = 0; chnId < pSelf->mMaxChnNum; chnId++){
+
+        for(int chnId = 0; chnId < maxChn; chnId++){
+            int win_x = (chnId % cols) * win_width;
+            int win_y = (chnId / cols) * win_height;
+            if (win_x + win_width > ctx.screenWidth || win_y + win_height > ctx.screenHeight)
+                break;
+
+            Rect rect(win_x, win_y, win_width, win_height);
             vChnObject *pVideoObj = pSelf->getVideoChnObject(chnId);
             if(pVideoObj){
-            	memset(&frame, 0, sizeof(frame));
-            	frame.dmabuf_fd = pVideoObj->dma.fd;
-            	frame.width = pVideoObj->image.cols;
-            	frame.height = pVideoObj->image.rows;
-            	frame.pitch_bytes = pVideoObj->image.cols * 3; //BGR888为3个字节
-            	frame.rotation = HAL_TRANSFORM_ROT_270;
-            	frame.rga_format = RK_FORMAT_BGR_888;
-        		if (window_commit_pro(chnId, &frame) != 0)
-        			fprintf(stderr, "window_commit_pro(%d) failed\n", chnId);
-                bShowNoSig = true;
-                
-            }else if(bShowNoSig){
-                //disp_commit(noSignal_img.data, noSignal_img.cols, noSignal_img.rows, HAL_TRANSFORM_ROT_270);
-                bShowNoSig = false;
-            }
-        }
-    	if (window_refresh_pro() != 0)
-    		perror("window_refresh_pro");
-        
-        msleep(15);
-    }
-
-	disp_release_pro();
-
-    pthread_exit(NULL);
-}
-
-static void *paintBox_thread(void *para)
-{
-    Analyzer *pSelf = (Analyzer *)para;
-
-	// 1.初始化屏幕硬件，并创建display区域
-	int sw = 0, sh = 0, refresh = 0;
-	if (0 == screen_info(&sw, &sh, &refresh)){
-		display_t display_dev = {0, 0, sw, sh};
-		if (0 != uiLayer_init_pro(&display_dev)) {
-            pthread_exit(NULL);
-		}
-	}
-    set_uiLayer_on_top(true);
-    set_alpha_blend_mode(1);
-    
-    // 2.向display区域添加4个窗口
-    int win_width = sw/2,  cols = 2/*行数*/;
-    int win_height = sh/2, rows = 2/*列数*/;
-	for (int i = 0; i < pSelf->mMaxChnNum; i++) {
-		window_t win = {0};
-		win.zpos = i;
-		win.win_x = (i%cols)*win_width;
-		win.win_y = (i/rows)*win_height;
-		win.win_w = win_width;
-		win.win_h = win_height;
-		if (add_window_to(UILAYER, &win) < 0) {
-			fprintf(stderr, "add_window_to UILAYER chn %d failed\n", i);
-		}
-	}
-    
-    int win_width_270 = win_height;
-    int win_height_270 = win_width;
-    void *dma_pBuffer[4] = {NULL, NULL, NULL, NULL};
-    int dma_fd[4] = {-1, -1, -1, -1};
-    const size_t overlay_plane_bytes = (size_t)win_width_270 * win_height_270 * 4;
-    for (int i = 0; i < pSelf->mMaxChnNum; i++) {
-        if (alloc_dmabuf(overlay_plane_bytes, &dma_fd[i], &dma_pBuffer[i]) != 0) {
-            fprintf(stderr, "alloc_dmabuf failed (%zu bytes)\n", overlay_plane_bytes);
-        } else if (dma_pBuffer[i]) {
-            /* ABGR8888：A=0 为全透明，整缓冲清零即可 */
-            memset(dma_pBuffer[i], 0, overlay_plane_bytes);
-            dma_sync_cpu_to_device(dma_fd[i]);
-        }
-    }
-
-    
-    Mat drawFull;
-    Mat drawScaled(win_height_270, win_width_270, CV_8UC4);
-
-    int chnId = 0;
-    ChnResult_t result;
-	display_dmabuf_frame_t frame;
-    pSelf->mPaintBoxThreadWorking = true;
-    while(1){
-        if(!pSelf->mPaintBoxThreadWorking){
-            msleep(5);
-            break;
-        }
-        
-        if(NULL == pSelf){
-            msleep(5);
-            break;
-        }
-        
-        for(chnId = 0; chnId < pSelf->mMaxChnNum; chnId++){
-            vChnObject *pVideoObj = pSelf->getVideoChnObject(chnId);
-            if(pVideoObj){
+                ChnResult_t result;
+                int srcW = 0, srcH = 0, srcFd = -1;
                 pthread_rwlock_rdlock(&pVideoObj->imgLock);
-                int ic = pVideoObj->image.cols;
-                int ir = pVideoObj->image.rows;
-                memset(&result, 0, sizeof(ChnResult_t));
+                srcW = pVideoObj->image.cols;
+                srcH = pVideoObj->image.rows;
+                srcFd = pVideoObj->dma.fd;
                 memcpy(&result, &pVideoObj->chnResult, sizeof(ChnResult_t));
                 pthread_rwlock_unlock(&pVideoObj->imgLock);
 
-                // 这块地方非常耗CPU，后面有时间可以考虑把它优化了。
-                if (ic > 0 && ir > 0 && dma_pBuffer[chnId]) {
-                    drawFull.create(ir, ic, CV_8UC4);
-                    drawFull.setTo(Scalar(0, 0, 0, 0));
-                    // 画框到一个大画面
-                    paint_algorithm_result(drawFull, result);
-                    // 把画面重新弄小
-                    cv::resize(drawFull, drawScaled, drawScaled.size(), 0, 0, INTER_LINEAR);
-                    // 把再把小画面拷贝到dma内存上
-                    copy_bgra_mat_to_abgr8888(drawScaled, dma_pBuffer[chnId], win_width_270 * 4);
-                } else if (dma_pBuffer[chnId]) {
-                    memset(dma_pBuffer[chnId], 0, overlay_plane_bytes);
+                if (srcFd < 0 || !rgaBlitToWindow(srcFd, srcW, srcH,
+                                                 ctx.bufFd, ctx.screenWidth, ctx.screenHeight, rect)) {
+                    static bool logOnce = false;
+                    if (!logOnce) {
+                        fprintf(stderr, "rga blit to window failed\n");
+                        logOnce = true;
+                    }
                 }
-                dma_sync_cpu_to_device(dma_fd[chnId]);
-
-            	memset(&frame, 0, sizeof(frame));
-            	frame.dmabuf_fd = dma_fd[chnId];
-            	frame.width = win_width_270;
-            	frame.height = win_height_270;
-            	frame.pitch_bytes = win_width_270 * 4; //ABGR8888为4个字节
-            	frame.rotation = HAL_TRANSFORM_ROT_270;
-            	frame.rga_format = RK_FORMAT_ABGR_8888;
-        		if (uiLayer_commit_pro(chnId, &frame) != 0)
-        			fprintf(stderr, "window_commit_pro(%d) failed\n", chnId);
+                paint_algorithm_result(canvas, rect, result, srcW, srcH);
+                chnHadVideo[chnId] = true;
+            }else if(chnHadVideo[chnId]){
+                /* 该通道掉线，恢复成背景 */
+                if (!noSignal_win.empty())
+                    noSignal_win.copyTo(canvas(rect));
+                else
+                    canvas(rect).setTo(Scalar(0, 0, 0, 0));
+                chnHadVideo[chnId] = false;
             }
         }
-    	if (uiLayer_refresh_pro() != 0)
-    		perror("window_refresh_pro");
-        
+
+        dma_sync_cpu_to_device(ctx.bufFd);
+        if (0 != disp_commit(ctx.planeHandle, ctx.bufHandle))
+            fprintf(stderr, "disp_commit failed\n");
+
         msleep(15);
     }
-    
-	uiLayer_release_pro();
+
+    releaseDisplay(&ctx);
 
     pthread_exit(NULL);
 }
@@ -377,31 +400,22 @@ Analyzer *Analyzer::m_pSelf = NULL;
 Analyzer::Analyzer(int32_t maxChn) :
     mAnalyzeThreadWorking(false),
     mDisplayThreadWorking(false),
-    mPaintBoxThreadWorking(false),
     mMaxChnNum(maxChn)
 {
     //rga_init();
-    
+
     /*初始化通道锁*/
     pthread_mutex_init(&mVideoChnLock, NULL);
     //pthread_mutex_init(&mAudioChnLock, NULL);
-    
+
     /*创建线程*/
     if(0 != CreateJoinThread(imgAnalyze_thread, this, &mAnalyzeTid)){
         return ;
     }
-    
-	if (0 != screen_init()){
-        return ;
-	}
+
     if(0 != CreateJoinThread(imgDisplay_thread, this, &mDisplayTid)){
         return ;
     }
-#if 1
-    if(0 != CreateJoinThread(paintBox_thread, this, &mDisplayTid)){
-        return ;
-    }
-#endif
 }
 Analyzer::~Analyzer()
 {
@@ -409,7 +423,7 @@ Analyzer::~Analyzer()
     // 1，等待取流线程跑起来
     int timeOut_ms = 1000; //设置n(ms)超时，超时就不等了
     while(1){
-        if(((true == mDisplayThreadWorking)&&(true == mAnalyzeThreadWorking)&&(true == mPaintBoxThreadWorking))||(timeOut_ms <= 0)){
+        if(((true == mDisplayThreadWorking)&&(true == mAnalyzeThreadWorking))||(timeOut_ms <= 0)){
             break;
         }
         timeOut_ms--;
@@ -426,13 +440,13 @@ Analyzer::~Analyzer()
         }else if(0 != exitCode){
             switch (exitCode) {
                 case ESRCH:  // 没有找到线程ID
-                    PRINT_ERROR("imgAnalyze_thread exit: No thread with the given ID was found.");
+                    fprintf(stderr, "imgAnalyze_thread exit: No thread with the given ID was found.\n");
                     break;
                 case EINVAL: // 线程不可连接或已经有其他线程在等待它
-                    PRINT_ERROR("imgAnalyze_thread exit: Thread is detached or already being waited on.");
+                    fprintf(stderr, "imgAnalyze_thread exit: Thread is detached or already being waited on.\n");
                     break;
                 case EDEADLK: // 死锁 - 线程尝试join自己
-                    PRINT_ERROR("imgAnalyze_thread exit: Deadlock detected - thread is trying to join itself.");
+                    fprintf(stderr, "imgAnalyze_thread exit: Deadlock detected - thread is trying to join itself.\n");
                     break;
             }
             continue;
@@ -448,13 +462,13 @@ Analyzer::~Analyzer()
         }else if(0 != exitCode){
             switch (exitCode) {
                 case ESRCH:  // 没有找到线程ID
-                    PRINT_ERROR("imgDisplay_thread exit: No thread with the given ID was found.");
+                    fprintf(stderr, "imgDisplay_thread exit: No thread with the given ID was found.\n");
                     break;
                 case EINVAL: // 线程不可连接或已经有其他线程在等待它
-                    PRINT_ERROR("imgDisplay_thread exit: Thread is detached or already being waited on.");
+                    fprintf(stderr, "imgDisplay_thread exit: Thread is detached or already being waited on.\n");
                     break;
                 case EDEADLK: // 死锁 - 线程尝试join自己
-                    PRINT_ERROR("imgDisplay_thread exit: Deadlock detected - thread is trying to join itself.");
+                    fprintf(stderr, "imgDisplay_thread exit: Deadlock detected - thread is trying to join itself.\n");
                     break;
             }
             continue;
@@ -464,13 +478,11 @@ Analyzer::~Analyzer()
     /*回收视频资源*/
     delAllVideoChannel();
     pthread_mutex_destroy(&mVideoChnLock);
-    
-	screen_exit();
 
     /*回收音频资源*/
     //delAllAudioChannel();
     //pthread_mutex_destroy(&mAudioChnLock);
-    
+
     //rga_unInit();
 }
 void Analyzer::createAnalyzer(int32_t maxChn)
@@ -490,8 +502,8 @@ int32_t Analyzer::upDateVideoChannel(int chnId, char *imgData, ImgDesc_t imgDesc
     for (auto it = m_VideoChannellist.begin(); it != m_VideoChannellist.end(); ++it) {
         // 找到目标对象
         if ((*it)->chnId == chnId) {
-            targetObj = *it;  
-            
+            targetObj = *it;
+
             // 图像信息改变，销毁原来图像缓存
             if((targetObj->image.cols != imgDesc.width)||(targetObj->image.rows != imgDesc.height)){
                 if(0 == releaseVideoChnObject(targetObj)){
@@ -502,17 +514,17 @@ int32_t Analyzer::upDateVideoChannel(int chnId, char *imgData, ImgDesc_t imgDesc
                     return -2;
                 }
             }
-            
+
             break;
         }
     }
-    
+
     // 需要创建一个[视频]通道对象
     if (!targetObj) {
         targetObj = createVideoChnObject(chnId, imgDesc.width, imgDesc.height);
         if(!targetObj)
             return -3;
-        
+
         m_VideoChannellist.push_back(targetObj);
     }
     pthread_mutex_unlock(&mVideoChnLock);
@@ -521,16 +533,15 @@ int32_t Analyzer::upDateVideoChannel(int chnId, char *imgData, ImgDesc_t imgDesc
     Image srcImage, dstImage;
     memset(&srcImage, 0, sizeof(srcImage));
     memset(&dstImage, 0, sizeof(dstImage));
-    
+
     srcImage.fmt = rgaFmt(imgDesc.fmt);
     srcImage.width = imgDesc.width;
     srcImage.height = imgDesc.height;
     srcImage.hor_stride = imgDesc.horStride;
     srcImage.ver_stride = imgDesc.verStride;
     srcImage.rotation = HAL_TRANSFORM_ROT_0;
-    srcImage.fd = -1;
     srcImage.pBuf = imgData;
-    
+
     dstImage.fmt = RK_FORMAT_BGR_888;
     dstImage.width = targetObj->image.cols;
     dstImage.height = targetObj->image.rows;
@@ -539,7 +550,7 @@ int32_t Analyzer::upDateVideoChannel(int chnId, char *imgData, ImgDesc_t imgDesc
     dstImage.rotation = HAL_TRANSFORM_ROT_0;
     dstImage.fd = targetObj->dma.fd;
     dstImage.pBuf = (void *)targetObj->dma.pBuffer;
-    
+
     pthread_rwlock_wrlock(&targetObj->imgLock);
     srcImg_ConvertTo_dstImg(&dstImage, &srcImage);
     pthread_rwlock_unlock(&targetObj->imgLock);
@@ -600,7 +611,7 @@ int32_t Analyzer::releaseVideoChnObject(vChnObject *pObj)
 {
     if(NULL == pObj)
         return -1;
-    
+
     // 1. 销毁Mat资源（OpenCV会自动管理）和dma内存
     pthread_rwlock_wrlock(&pObj->imgLock);
     pObj->image.release();
@@ -611,13 +622,13 @@ int32_t Analyzer::releaseVideoChnObject(vChnObject *pObj)
         close(pObj->dma.fd);
     }
     pthread_rwlock_unlock(&pObj->imgLock);
-    
+
     // 2. 销毁读写锁
     pthread_rwlock_destroy(&pObj->imgLock);
-    
+
     // 3. 销毁通道对象
     delete pObj;
-    
+
     return 0;
 }
 
@@ -638,7 +649,7 @@ int analyzer_init(int32_t maxChn)
 {
     // 创建图像分析器
     Analyzer::createAnalyzer(maxChn);
-    
+
     // 模型初始化
     algorithm_init();
 
@@ -651,7 +662,7 @@ void analyzer_exit()
     if(pAnalyzer){
         delete pAnalyzer;
     }
-    
+
     // 模型初始化
     algorithm_unInit();
 }
@@ -663,7 +674,6 @@ int videoOutHandle(char *imgData, ImgDesc_t imgDesc)
     if(pAnalyzer){
         pAnalyzer->upDateVideoChannel(imgDesc.chnId, imgData, imgDesc);
     }
-    
+
     return 0;
 }
-

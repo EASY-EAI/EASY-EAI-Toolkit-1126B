@@ -7,11 +7,14 @@
 
 static bool g_Algorithm_is_NotReady = true;
 
-//static rknn_context gBSDCtx;
+static rknn_context gBSDCtx;
 
 int algorithm_init()
 {
-	//bsd_init(&gBSDCtx, "bsd_person.model");
+    if(0 != bsd_init(&gBSDCtx, "./bsd_person.model")){
+        printf("bsd_init failed\n");
+        return -1;
+    }
 
     g_Algorithm_is_NotReady = false;
     return 0;
@@ -19,8 +22,8 @@ int algorithm_init()
 
 int algorithm_unInit()
 {
-	//bsd_release(gBSDCtx);
-	return 0;
+    bsd_release(gBSDCtx);
+    return 0;
 }
 
 ChnResult_t algorithm_process(int chnId, Mat image)
@@ -38,11 +41,11 @@ ChnResult_t algorithm_process(int chnId, Mat image)
     }
     // 目标检测正式开始:
     // ==========================================================================================
-	//ret = bsd_run(gBSDCtx, image, &detect_result_group);
-    //if(0 != ret){
-	//	usleep(1000);
-	//	return chnResult;
-    //}
+	ret = bsd_run(gBSDCtx, image, &detect_result_group);
+    if(0 != ret){
+		usleep(1000);
+		return chnResult;
+    }
     
 	resultNum = detect_result_group.count;
 	if(resultNum <= 0){

@@ -19,8 +19,8 @@ add_definitions(-Wall -Wpointer-arith)
 # use c++ 11
 #set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fPIC -Wall")
 #set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++11 -fPIC -Wall")
-set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=gold")
-set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fuse-ld=gold")
+#set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=gold")
+#set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fuse-ld=gold")
 
 # ======================== easyeai_api =========================
 set(toolkit_root ${CMAKE_CURRENT_SOURCE_DIR}/../../easyeai-api)
@@ -30,7 +30,7 @@ set(meida_root     ${toolkit_root}/media)
 
 include (${common_root}/base64/api.cmake)
 include (${common_root}/system_opt/api.cmake)
-include (${common_root}/log_manager/api.cmake)
+include (${common_root}/log_manager_pro/api.cmake)
 include (${meida_root}/rga/api.cmake)
 #include (${meida_root}/gst_opt/api.cmake)
 include (${meida_root}/display/api.cmake)
@@ -41,7 +41,7 @@ include (${algorithm_root}/person_detect/api.cmake)
 set(api_inc 
     ${BASE64_INCLUDE_DIRS} 
     ${SYSOPT_INCLUDE_DIRS} 
-    ${LOGMANAGER_INCLUDE_DIRS} 
+    ${LOGMANAGER_PRO_INCLUDE_DIRS}
     ${RGA_INCLUDE_DIRS} 
     #${GSTOPT_INCLUDE_DIRS} 
     ${DISPLAY_INCLUDE_DIRS} 
@@ -56,7 +56,7 @@ file(GLOB api_srcs
     )
 ## api静态库文件路径
 link_directories(
-    ${LOGMANAGER_LIBS_DIRS} 
+    ${LOGMANAGER_PRO_LIBS_DIRS}
     #${GSTOPT_LIBS_DIRS} 
     ${DISPLAY_LIBS_DIRS} 
     ${BSD_LIBS_DIRS} 
@@ -66,7 +66,7 @@ link_directories(
 set(sysLib_list 
     ${BASE64_LIBS} 
     ${SYSOPT_LIBS} 
-    ${LOGMANAGER_LIBS} 
+    ${LOGMANAGER_PRO_LIBS}
     ${RGA_LIBS} 
     #${GSTOPT_LIBS} 
     ${DISPLAY_LIBS} 
@@ -109,11 +109,11 @@ set(sysLib_list
 
 # -I
 set(custom_inc
-    ${CMAKE_SYSROOT}/usr/include/ 
-    ${CMAKE_SYSROOT}/usr/include/opencv4/ 
-    #${GTK3_INCLUDE_DIRS} 
-    #${GST1.0_INCLUDE_DIRS} 
-    #${GST1.0_VIDEO_INCLUDE_DIRS} 
+    ${CMAKE_SYSROOT}/usr/include/
+    ${CMAKE_SYSROOT}/usr/include/opencv4/
+    #${GTK3_INCLUDE_DIRS}
+    #${GST1.0_INCLUDE_DIRS}
+    #${GST1.0_VIDEO_INCLUDE_DIRS}
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src/capturer/camera
 )
@@ -121,17 +121,17 @@ set(custom_inc
 link_directories(
     ${CAMKE_SYSROOT}/usr/lib/aarch64-linux-gnu/lapack
     ${CAMKE_SYSROOT}/usr/lib/aarch64-linux-gnu/blas
-    #${PROJECT_SOURCE_DIR}/libs 
+    #${PROJECT_SOURCE_DIR}/libs
 )
 # -l
 set(custom_libs
-    rga 
-    opencv_core 
-    opencv_imgproc 
+    rga
+    opencv_core
+    opencv_imgproc
     opencv_imgcodecs
-    #${GTK3_LIBRARIES} 
-    #${GST1.0_LIBRARIES} 
-    #${GST1.0_VIDEO_LIBRARIES} 
+    #${GTK3_LIBRARIES}
+    #${GST1.0_LIBRARIES}
+    #${GST1.0_VIDEO_LIBRARIES}
 )
 # source code
 aux_source_directory(./src dir_srcs)

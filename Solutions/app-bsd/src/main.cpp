@@ -13,13 +13,9 @@
 #include "analyzer/analyzer.h"
 
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+/* loaction 为 cif 采集节点号：转接板插第一路 MIPI 时 CH0~CH3 对应 video2~video5 */
 static const SrcCfg_t SrcCfg_tab[] = {
 	{
-		.srcType   = "AHD",
-		.loaction  = "1",
-		.videoEncType = "NV12",
-		.audioEncType = "null",
-	}, {
 		.srcType   = "AHD",
 		.loaction  = "2",
 		.videoEncType = "NV12",
@@ -34,29 +30,12 @@ static const SrcCfg_t SrcCfg_tab[] = {
 		.loaction  = "4",
 		.videoEncType = "NV12",
 		.audioEncType = "null",
-/* 目前demo仅适配了4路，另外4路注释不要打开
 	}, {
 		.srcType   = "AHD",
-		.loaction  = "12",
+		.loaction  = "5",
 		.videoEncType = "NV12",
 		.audioEncType = "null",
-	}, {
-		.srcType   = "AHD",
-		.loaction  = "13",
-		.videoEncType = "NV12",
-		.audioEncType = "null",
-	}, {
-		.srcType   = "AHD",
-		.loaction  = "14",
-		.videoEncType = "NV12",
-		.audioEncType = "null",
-	}, {
-		.srcType   = "AHD",
-		.loaction  = "15",
-		.videoEncType = "NV12",
-		.audioEncType = "null",
-*/
-    }
+	}
 };
 
 
@@ -69,7 +48,9 @@ static void handleSigInt(int signo)
 }
 int main(int argc, char **argv)
 {
-#if 0
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+
     struct sigaction act={0};
     sigemptyset(&act.sa_mask);
     act.sa_handler = handleSigInt;
@@ -78,7 +59,6 @@ int main(int argc, char **argv)
         perror("sigaction(SIGINT)");
         return -1;
     }
-#endif
     
     int ret = -1;
     int chnNums = ARRAY_SIZE(SrcCfg_tab);
