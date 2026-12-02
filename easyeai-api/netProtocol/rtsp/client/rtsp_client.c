@@ -27,6 +27,7 @@
 
 #define DEFAULT_RECONNECT_MS  3000
 #define DEFAULT_RECV_TIMEOUT  5000
+#define KEEPALIVE_INTERVAL_MS 20000
 
 struct RtspClient {
     /* ---- configuration ---- */
@@ -50,6 +51,10 @@ struct RtspClient {
     int                tcp_fd;
     int                cseq;
     char               session[64];
+
+    /* ---- SDP 解析结果（SETUP 目标） ---- */
+    char               content_base[256];
+    char               control[256];
 
     /* ---- RTP / NALU reassembly ---- */
     uint8_t           *au_buf;
@@ -246,16 +251,16 @@ static void base64_encode(const char* src, char* dst, int dst_size)
 /* ========================================================================
  *  RTSP request/response
  * ======================================================================== */
-static int send_request(RtspClient* c, const char* method,
-                        const char* extra_headers)
+static int send_request_url(RtspClient* c, const char* method,
+                            const char* url, const char* extra_headers)
 {
     char req[2048];
     int offset = 0;
 
     offset += snprintf(req + offset, sizeof(req) - offset,
-                      "%s rtsp://%s:%d%s RTSP/1.0\r\n"
+                      "%s %s RTSP/1.0\r\n"
                       "CSeq: %d\r\n",
-                      method, c->host, c->port, c->path, c->cseq);
+                      method, url, c->cseq);
 
     if (c->user[0] != '\0') {
         char auth_str[512];
@@ -295,6 +300,14 @@ static int send_request(RtspClient* c, const char* method,
 
     c->cseq++;
     return 0;
+}
+
+static int send_request(RtspClient* c, const char* method,
+                        const char* extra_headers)
+{
+    char url[1024];
+    snprintf(url, sizeof(url), "rtsp://%s:%d%s", c->host, c->port, c->path);
+    return send_request_url(c, method, url, extra_headers);
 }
 
 static int recv_response(RtspClient* c, char* buf, int buf_size)
@@ -355,6 +368,71 @@ static int rtsp_options(RtspClient* c)
     return (status == 200) ? 0 : -1;
 }
 
+/* 从 DESCRIBE 响应里取 Content-Base 与首个 a=control:。
+ * gortsplib / live555 等服务端只接受 SETUP 打在 control URL 上。 */
+static void parse_sdp(RtspClient* c, const char* resp)
+{
+    const char* body = strstr(resp, "\r\n\r\n");
+    if (!body)
+        return;
+    body += 4;
+
+    const char* cb = strstr(resp, "Content-Base:");
+    if (cb && cb < body) {
+        const char* v = cb + strlen("Content-Base:");
+        while (*v == ' ') v++;
+        const char* e = strstr(v, "\r\n");
+        if (e) {
+            int len = (int)(e - v);
+            if (len > 0 && len < (int)sizeof(c->content_base)) {
+                memcpy(c->content_base, v, (size_t)len);
+                c->content_base[len] = '\0';
+            }
+        }
+    }
+
+    const char* p = body;
+    while ((p = strstr(p, "a=control:")) != NULL) {
+        p += strlen("a=control:");
+        const char* e = strstr(p, "\r\n");
+        int len = e ? (int)(e - p) : (int)strlen(p);
+        while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+        if (len > 0 && len < (int)sizeof(c->control)) {
+            memcpy(c->control, p, (size_t)len);
+            c->control[len] = '\0';
+            return;
+        }
+        if (!e) break;
+        p = e;
+    }
+}
+
+/* 拼出 SETUP 的请求 URI：绝对 control 直接使用，相对 control 基于
+ * Content-Base（缺省回落到客户端配置的 URL）拼接 */
+static void build_setup_url(RtspClient* c, char* out, int out_size)
+{
+    char base[1024];
+
+    if (c->content_base[0] != '\0') {
+        snprintf(base, sizeof(base), "%s", c->content_base);
+    } else {
+        snprintf(base, sizeof(base), "rtsp://%s:%d%s", c->host, c->port, c->path);
+    }
+
+    if (c->control[0] == '\0' || strcmp(c->control, "*") == 0) {
+        snprintf(out, out_size, "%s", base);
+    } else if (strncmp(c->control, "rtsp://", 7) == 0 ||
+               strncmp(c->control, "rtsps://", 8) == 0) {
+        snprintf(out, out_size, "%s", c->control);
+    } else if (c->control[0] == '/') {
+        snprintf(out, out_size, "rtsp://%s:%d%s", c->host, c->port, c->control);
+    } else {
+        int blen = (int)strlen(base);
+        while (blen > 0 && base[blen - 1] == '/') blen--;
+        snprintf(out, out_size, "%.*s/%s", blen, base, c->control);
+    }
+}
+
 static int rtsp_describe(RtspClient* c)
 {
     if (send_request(c, "DESCRIBE", "Accept: application/sdp\r\n") < 0)
@@ -363,15 +441,22 @@ static int rtsp_describe(RtspClient* c)
     if (recv_response(c, resp, sizeof(resp)) < 0) return -1;
     int status = 0;
     sscanf(resp, "RTSP/1.0 %d", &status);
-    return (status == 200) ? 0 : -1;
+    if (status != 200) return -1;
+
+    c->content_base[0] = '\0';
+    c->control[0] = '\0';
+    parse_sdp(c, resp);
+    return 0;
 }
 
 static int rtsp_setup(RtspClient* c)
 {
+    char url[1024];
     char extra[256];
+    build_setup_url(c, url, sizeof(url));
     snprintf(extra, sizeof(extra),
              "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n");
-    if (send_request(c, "SETUP", extra) < 0) return -1;
+    if (send_request_url(c, "SETUP", url, extra) < 0) return -1;
     char resp[2048];
     if (recv_response(c, resp, sizeof(resp)) < 0) return -1;
     int status = 0;
@@ -661,6 +746,8 @@ static void* rtsp_client_thread(void* arg)
                 c->tcp_fd = -1;
             }
             c->session[0] = '\0';
+            c->content_base[0] = '\0';
+            c->control[0] = '\0';
             c->seq_inited = false;
             c->frag_in_progress = false;
             c->frag_size = 0;
@@ -742,7 +829,25 @@ static void* rtsp_client_thread(void* arg)
 
         /* ---- Receive loop ---- */
         bool connection_lost = false;
+        struct timespec last_keepalive;
+        clock_gettime(CLOCK_MONOTONIC, &last_keepalive);
+
         while (c->running && !connection_lost) {
+            /* 会话保活：服务端按 RTSP 请求计时（如 gortsplib 默认 55s），
+             * 长时间无请求会主动断开，需周期性发 GET_PARAMETER */
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long idle_ms = (now.tv_sec - last_keepalive.tv_sec) * 1000L +
+                           (now.tv_nsec - last_keepalive.tv_nsec) / 1000000L;
+            if (idle_ms >= KEEPALIVE_INTERVAL_MS) {
+                if (send_request(c, "GET_PARAMETER", NULL) < 0) {
+                    notify_event(c, RTSP_CLIENT_EVENT_DISCONNECTED);
+                    connection_lost = true;
+                    break;
+                }
+                last_keepalive = now;
+            }
+
             fd_set read_set;
             FD_ZERO(&read_set);
             FD_SET(c->tcp_fd, &read_set);
