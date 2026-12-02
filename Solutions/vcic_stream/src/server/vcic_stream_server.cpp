@@ -288,7 +288,7 @@ static int do_start_stream(void)
     return 0;
 }
 
-/* 停止推流 */
+/* 停止推流：仅在进程退出路径调用，运行中停流由 VCIC 库内部完成 */
 static int do_stop_stream(void)
 {
     pthread_mutex_lock(&g_mutex);
@@ -511,9 +511,8 @@ int main(int argc, char *argv[])
      * 用 poll 替代 sleep：poll 在信号到达时立即返回 -1(EINTR)，
      * 比 sleep 更可靠地响应信号。
      *
-     * 采集启停由显示端的取流请求驱动：
-     *   feed 回调被调用   → 有客户端在取流 → 启动采集
-     *   超过 2s 没回调    → 客户端已停流   → 停止采集
+     * 采集仅启动由取流请求驱动：收到第一次 feed 回调即启动采集，
+     * 之后持续采集不停；进程退出时统一收尾。
      */
     uint32_t tick = 0;
 
@@ -532,11 +531,6 @@ int main(int argc, char *argv[])
                 VCIC_server_send_event(g_vcicServer, VCIC_EVENT_CAM_STATUS,
                                        evt, sizeof(evt));
             }
-        } else if (!demand && g_streaming) {
-            PRINT_INFO(h_server, "[server]: no stream demand for %llu ms, stop capture\n",
-                       (unsigned long long)(STREAM_IDLE_TIMEOUT_US / 1000));
-            do_stop_stream();
-            tick = 0;
         }
 
         if (g_streaming) {

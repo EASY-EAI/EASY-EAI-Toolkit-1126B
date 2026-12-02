@@ -89,11 +89,13 @@ sudo ./vcic_stream_server --file <h264_file> [ifname] [local_ip] [framerate] [fm
 sudo ./vcic_stream_server --file miaobiao.h264 eth0 192.168.1.20 30 h264
 ```
 
-采集完全由显示端控制，Server 端没有终端交互命令：
+采集启动由显示端驱动，Server 端没有终端交互命令：
 
 > 客户端下发 `START_STREAM` 后，服务端收到第一次 feed 回调即自动启动采集；
-> 客户端停流或异常断开后，约 2 秒无取流请求则自动关闭采集（降功耗、降发热）。
-> 显示端按下 `start` 到出画面约有 0.3~1 秒延迟（VI 使能会触发 ISP 3A 启动）。
+> 客户端停流后**采集不停止**，管线持续运行，再次 `start` 直接恢复出图。
+> （不做空闲停采集的原因：camera 模式下反复拆建 VI/VENC 管线存在卡死问题，
+> 拆管线会挂在 `RK_MPI_VENC_GetStream` 的无限等待上；代价是停流期间持续编码。）
+> 显示端第一次按下 `start` 到出画面约有 0.3~1 秒延迟（VI 使能会触发 ISP 3A 启动）。
 >
 > Server 运行中按 `Ctrl+C`（或发送 `SIGTERM`）退出；客户端退出不会结束 Server 进程。
 
@@ -126,7 +128,7 @@ Client 启动后自动开始取流，收到画面后自动解码显示。运行�
 | 命令 | 说明 |
 |------|------|
 | `start` | 开始取流（向摄像头下发 `START_STREAM`，摄像头随即启动采集） |
-| `stop` | 停止取流（屏幕保持最后一帧；摄像头约 2 秒后关闭采集） |
+| `stop` | 停止取流（屏幕保持最后一帧；摄像头侧采集持续运行，`start` 可直接恢复） |
 | `status` | 查看取流/显示统计 |
 | `set <id> <hex>` | 下发摄像头参数，如 `set 3 001e8480`（bitrate = 2,000,000 bps） |
 | `get <id>` | 查询摄像头参数，如 `get 3`（返回最近一次 SET 的值） |
@@ -226,7 +228,8 @@ VCIC（Vehicle Camera Interface Consortium）是基于 ISO 17215 标准的车载
 > 注意：`vcic.h` 的服务端 API **没有**“客户端请求启停”的回调。
 > START_STREAM / STOP_STREAM 由 `libvcic.a` 内部处理（自动启停取流线程），
 > 应用层只能观察到：有客户端取流时 feed 回调被调用、停流后不再调用。
-> 本工程因此用 feed 回调时间戳做心跳，超过 2 秒无回调即判定停流。
+> 本工程用 feed 回调时间戳做心跳驱动首次启动采集；空闲不再自动停采集
+> （原因见 1.2 节说明）。
 
 ### 3.2 Client 端 API（域控侧）
 
