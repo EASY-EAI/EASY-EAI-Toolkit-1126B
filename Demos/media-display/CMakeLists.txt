@@ -26,31 +26,35 @@ set(common_root    ${toolkit_root}/common)
 set(media_root     ${toolkit_root}/media)
 
 include (${common_root}/system_opt/api.cmake)
+include (${common_root}/log_manager_pro/api.cmake)
 include (${media_root}/display/api.cmake)
 include (${media_root}/rga/api.cmake)
 ## api头文件路径
-set(api_inc 
-#    ${CMAKE_SYSROOT}/usr/include/rkfacial 
-    ${SYSOPT_INCLUDE_DIRS} 
-    ${RGA_INCLUDE_DIRS} 
-    ${DISPLAY_INCLUDE_DIRS} 
+set(api_inc
+#    ${CMAKE_SYSROOT}/usr/include/rkfacial
+    ${SYSOPT_INCLUDE_DIRS}
+    ${LOGMANAGER_PRO_INCLUDE_DIRS}
+    ${RGA_INCLUDE_DIRS}
+    ${DISPLAY_INCLUDE_DIRS}
     )
 ## api源文件路径
-file(GLOB api_srcs 
-    ${SYSOPT_SOURCE_DIRS} 
-    ${RGA_SOURCE_DIRS} 
-    #${DISPLAY_SOURCE_DIRS} 
-#    ./*.c ./*.cpp 
+file(GLOB api_srcs
+    ${SYSOPT_SOURCE_DIRS}
+    ${RGA_SOURCE_DIRS}
+    #${DISPLAY_SOURCE_DIRS}
+#    ./*.c ./*.cpp
     )
 ## api静态库文件路径
 link_directories(
+    ${LOGMANAGER_PRO_LIBS_DIRS}
     ${DISPLAY_LIBS_DIRS}
     )
 ## 依赖的动态库文件
-set(sysLib_list 
-    ${SYSOPT_LIBS} 
-    ${RGA_LIBS} 
-    ${DISPLAY_LIBS} 
+set(sysLib_list
+    ${SYSOPT_LIBS}
+    ${RGA_LIBS}
+    ${LOGMANAGER_PRO_LIBS}
+    ${DISPLAY_LIBS}
     )
 
 #--------------------------
