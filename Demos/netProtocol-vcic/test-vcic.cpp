@@ -1,5 +1,5 @@
 /**
- * VCIC (ISO 17215) 简单 Demo
+ * VCIC 简单 Demo
  *
  * 演示如何使用 VCIC 统一接口创建 Server / Client，
  * 通过 SOME/IP 控制面 + AVTP 数据面进行视频帧传输。
