@@ -1,6 +1,6 @@
 # VCIC Stream — 车载摄像头视频流传输
 
-基于 VCIC（ISO 17215）协议的实时视频传输方案，支持双板协同与单板自测。
+基于 VCIC 车载摄像头视频接口的实时视频传输方案，支持双板协同与单板自测。
 
 ## 1. 使用方法
 
@@ -213,7 +213,7 @@ v4l2-ctl -d /dev/video23 --list-formats-ext   # 查看支持的分辨率和格�
 
 ## 3. VCIC 闭源库接口介绍
 
-VCIC（Vehicle Camera Interface Consortium）是基于 ISO 17215 标准的车载摄像头接口通信库，以闭源静态库形式提供（`libvcic.a`），头文件为 `vcic.h`。
+VCIC（Video Communication Interface for Cameras）是参考 ISO 17215-2 服务发现与控制模型实现的车载摄像头接口通信库，服务定义与序列化为自有约定，以闭源静态库形式提供（`libvcic.a`），头文件为 `vcic.h`。
 
 ### 3.1 Server 端 API（摄像头侧）
 
