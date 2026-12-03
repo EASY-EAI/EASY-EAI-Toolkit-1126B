@@ -2,8 +2,11 @@
  * Copyright 2023 by Guangzhou Easy EAI Technologny Co.,Ltd.
  * website: www.easy-eai.com
  *
- * VCIC (Video Communication Interface for Cameras) — ISO 17215
+ * VCIC (Video Communication Interface for Cameras)
  * 车载摄像头接口库公共 API
+ *
+ * 参考 ISO 17215-2 的服务发现与控制模型实现，服务定义与序列化为自有约定，
+ * 未通过 ISO 17215-5 一致性测试，不声明符合或兼容该标准。
  */
 
 #ifndef VCIC_H
